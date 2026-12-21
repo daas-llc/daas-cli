@@ -1,0 +1,50 @@
+{
+  "name": "@daas-llc/cli",
+  "version": "0.1.0",
+  "description": "Local-first developer and business operations CLI for Mercury, Cal.com, Discord, GitHub, and Bitwarden.",
+  "license": "MIT",
+  "author": "DaaS LLC <contact@daas.llc>",
+  "homepage": "https://daas.llc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/daas-llc/daas-cli.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "daas": "./bin/daas.js"
+  },
+  "files": [
+    "bin/daas.js",
+    "dist",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x bin/daas.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint .",
+    "check": "biome check .",
+    "format": "biome format --write .",
+    "format:check": "biome format --check .",
+    "ci": "npm run check && npm run typecheck && npm run build && npm test",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run ci"
+  },
+  "devDependencies": {
+    "@daas-llc/ts-sdk": "https://github.com/daas-llc/daas-ts-sdk/releases/download/v0.1.0/daas-llc-ts-sdk-0.1.0.tgz",
+    "@types/node": "^22.0.0"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "pino": "^10.4.0",
+    "pino-pretty": "^13.2.0",
+    "zod": "^4.6.7"
+  }
+}

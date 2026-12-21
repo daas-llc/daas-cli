@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/
+dist/
+dist-tests/
+mercury-exports/
+*.tgz
+.env
+.env.*
+!.env.example
