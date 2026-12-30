@@ -5,6 +5,59 @@
  *  - A single JSON object ({...}, possibly wrapping accounts/transactions/items/data/bookings/eventTypes)
  *  - Concatenated multi-line JSON objects emitted by Mercury CLI ({...}\n{...})
  */
+function stepStringChar(ch: string, escaped: boolean): { inString: boolean; escaped: boolean } {
+  if (escaped) return { inString: true, escaped: false };
+  if (ch === "\\") return { inString: true, escaped: true };
+  if (ch === '"') return { inString: false, escaped: false };
+  return { inString: true, escaped: false };
+}
+
+interface ScanState {
+  depth: number;
+  inString: boolean;
+  escaped: boolean;
+  start: number;
+}
+
+function advanceScan(
+  state: ScanState,
+  ch: string,
+  index: number,
+  text: string,
+  records: Record<string, unknown>[],
+): void {
+  if (state.inString) {
+    ({ inString: state.inString, escaped: state.escaped } = stepStringChar(ch, state.escaped));
+    return;
+  }
+  if (ch === '"') {
+    state.inString = true;
+    return;
+  }
+  if (ch === "{") {
+    if (state.depth === 0) state.start = index;
+    state.depth += 1;
+    return;
+  }
+  if (ch === "}") {
+    state.depth -= 1;
+    if (state.depth === 0 && state.start !== -1) {
+      const obj: unknown = JSON.parse(text.slice(state.start, index + 1));
+      if (isPlainObject(obj)) records.push(obj);
+      state.start = -1;
+    }
+  }
+}
+
+function extractBalancedJsonObjects(text: string): Record<string, unknown>[] {
+  const records: Record<string, unknown>[] = [];
+  const state: ScanState = { depth: 0, inString: false, escaped: false, start: -1 };
+  for (let i = 0; i < text.length; i += 1) {
+    advanceScan(state, text[i] ?? "", i, text, records);
+  }
+  return records;
+}
+
 export function parseJsonRecords(raw: string): Record<string, unknown>[] {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "No results.") {
@@ -19,44 +72,7 @@ export function parseJsonRecords(raw: string): Record<string, unknown>[] {
     // Fall through to streaming balanced-brace parser
   }
 
-  const records: Record<string, unknown>[] = [];
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  let start = -1;
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "{") {
-      if (depth === 0) start = i;
-      depth += 1;
-    } else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0 && start !== -1) {
-        const slice = trimmed.slice(start, i + 1);
-        const obj: unknown = JSON.parse(slice);
-        if (isPlainObject(obj)) {
-          records.push(obj);
-        }
-        start = -1;
-      }
-    }
-  }
-
-  return records;
+  return extractBalancedJsonObjects(trimmed);
 }
 
 export function parseJsonObject(raw: string): Record<string, unknown> | null {

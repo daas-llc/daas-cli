@@ -56,6 +56,248 @@ function getContext(cmd: Command) {
   return { globals, config, client };
 }
 
+function printCreatedInvoiceResult(
+  globals: ReturnType<typeof getGlobalOptions>,
+  created: { id: string; invoiceNumber?: string },
+  fallbackNumber: string,
+): void {
+  if (globals.json) {
+    writeJson(created);
+    return;
+  }
+  writeStdout(`Created invoice ${created.invoiceNumber ?? fallbackNumber} (ID: ${created.id})`);
+}
+
+async function handleCreateInvoiceAction(
+  opts: {
+    payload: string;
+    customerId?: string;
+    destinationAccountId?: string;
+    sendNow: boolean;
+    enableAchDebit: boolean;
+    enableCard: boolean;
+    useRealAccountNumber: boolean;
+  },
+  cmd: Command,
+): Promise<void> {
+  const { globals, config, client } = getContext(cmd);
+  const payload = loadValidatedInvoicePayload(opts.payload);
+  const customerId =
+    opts.customerId ?? payload.customer_id ?? (globals.dryRun ? "<CUSTOMER_ID>" : undefined);
+  const destinationAccountId =
+    opts.destinationAccountId ??
+    payload.destination_account_id ??
+    config.mercury.destinationAccountId ??
+    (globals.dryRun ? "<ACCOUNT_ID>" : undefined);
+  const invoiceOpts = {
+    customerId,
+    destinationAccountId,
+    sendNow: opts.sendNow,
+    enableAchDebit: opts.enableAchDebit,
+    enableCard: opts.enableCard,
+    useRealAccountNumber: opts.useRealAccountNumber,
+  };
+  const cliArgs = buildCreateInvoiceArgs(payload, invoiceOpts);
+
+  if (globals.dryRun) {
+    const preview = {
+      dryRun: true,
+      invoiceNumber: payload.invoice_number,
+      dueDate: payload.due_date,
+      lineItems: payload.line_items,
+      args: cliArgs,
+    };
+    if (globals.json) writeJson(preview);
+    else logger.info(preview, "[DRY-RUN] Validated Mercury invoice preview");
+    return;
+  }
+
+  const created = await client.createInvoice(payload, invoiceOpts);
+  if (opts.sendNow || payload.send_email_option === "SendNow") {
+    await notifyInvoiceSent(config, payload, created);
+  }
+  printCreatedInvoiceResult(globals, created, payload.invoice_number);
+}
+
+function loadValidatedInvoicePayload(filePath: string): InvoicePayload {
+  const payloadPath = resolve(filePath);
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(readFileSync(payloadPath, "utf8"));
+  } catch (err) {
+    throw new ValidationError(
+      `Invalid JSON in payload file '${payloadPath}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const validated = InvoicePayloadSchema.safeParse(parsedJson);
+  if (!validated.success) {
+    const details = validated.error.issues
+      .map((i) => `${i.path.join(".") || "payload"}: ${i.message}`)
+      .join("; ");
+    throw new ValidationError(`Invalid invoice payload: ${details}`);
+  }
+  return validated.data;
+}
+
+async function notifyInvoiceSent(
+  config: ReturnType<typeof loadConfig>["config"],
+  payload: InvoicePayload,
+  created: { id: string; invoiceNumber?: string; dueDate?: string; status?: string },
+): Promise<void> {
+  if (
+    !(
+      config.discord.mercuryWebhookUrl &&
+      config.notifications.enabledEvents.includes("invoice.sent")
+    )
+  ) {
+    return;
+  }
+  try {
+    const registry = createDefaultMercuryRegistry();
+    const event = buildInvoiceLifecycleEvent("invoice.sent", {
+      invoiceId: created.id,
+      invoiceNumber: created.invoiceNumber ?? payload.invoice_number,
+      amount: extractInvoiceAmount(created),
+      dueDate: created.dueDate ?? payload.due_date,
+      status: created.status ?? "open",
+      customerName: payload.client_name,
+      customerEmail: payload.client_email,
+    });
+    await sendDiscordWebhook(
+      config.discord.mercuryWebhookUrl,
+      registry.formatForDiscord(event, { mentionUserId: config.discord.mentionUserId }),
+    );
+  } catch (err) {
+    logger.warn(
+      `Invoice created, but failed to send Discord notification: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function resolveMercuryDiscordOptions(
+  webhookUrl: string | undefined,
+  mentionUserId: string | undefined,
+  config: ReturnType<typeof loadConfig>["config"],
+  requireWebhook: boolean,
+): { channelUrl: string; mentionUserId?: string; discordWebhookUrl?: string } {
+  const channelUrl = buildDiscordChannelUrl(
+    config.discord.guildId,
+    config.discord.mercuryChannelId,
+  );
+  const rawUserId = mentionUserId ?? config.discord.mentionUserId;
+  const resolvedUserId = rawUserId ? validateDiscordUserId(rawUserId) : undefined;
+  const rawWebhookUrl = webhookUrl ?? config.discord.mercuryWebhookUrl;
+  const discordWebhookUrl = rawWebhookUrl ? validateDiscordWebhookUrl(rawWebhookUrl) : undefined;
+
+  if (requireWebhook && !discordWebhookUrl) {
+    throw new ValidationError(
+      "Missing Discord webhook URL for Mercury invoice notifications.",
+      `Create a webhook in ${channelUrl} (Channel Settings -> Integrations -> Webhooks -> New Webhook) and pass --webhook-url or set DAAS_MERCURY_DISCORD_WEBHOOK_URL.`,
+    );
+  }
+  return { channelUrl, mentionUserId: resolvedUserId, discordWebhookUrl };
+}
+
+async function handleMercuryTestPing(
+  globals: ReturnType<typeof getGlobalOptions>,
+  discordWebhookUrl: string | undefined,
+  mentionUserId: string | undefined,
+  channelUrl: string,
+): Promise<void> {
+  if (globals.dryRun) {
+    const preview = { dryRun: true, action: "notify-invoices.test-ping", channelUrl };
+    if (globals.json) writeJson(preview);
+    else logger.info(preview, "[DRY-RUN] Would send test ping to Discord");
+    return;
+  }
+  await sendDiscordWebhook(
+    discordWebhookUrl as string,
+    buildDiscordPayload({
+      mentionUserId,
+      username: "Mercury",
+      content: `Mercury invoice notifications connected for ${channelUrl}`,
+    }),
+  );
+  if (globals.json) writeJson({ ok: true, testPingSent: true, channelUrl });
+  else writeStdout(`Sent test ping to ${channelUrl}`);
+}
+
+async function dispatchInvoiceNotifications(opts: {
+  dryRun: boolean;
+  seedOnly: boolean;
+  events: ReturnType<typeof detectInvoiceEvents>["events"];
+  nextState: ReturnType<typeof detectInvoiceEvents>["nextState"];
+  statePath: string;
+  discordWebhookUrl?: string;
+  mentionUserId?: string;
+  registry: ReturnType<typeof createDefaultMercuryRegistry>;
+}): Promise<number> {
+  if (opts.dryRun) return 0;
+  let sentCount = 0;
+  if (!opts.seedOnly) {
+    for (const ev of opts.events) {
+      await sendDiscordWebhook(
+        opts.discordWebhookUrl as string,
+        opts.registry.formatForDiscord(ev, { mentionUserId: opts.mentionUserId }),
+      );
+      sentCount += 1;
+    }
+  }
+  saveNotificationState(opts.statePath, opts.nextState);
+  return sentCount;
+}
+
+function printNotifyInvoicesSummary(opts: {
+  globals: ReturnType<typeof getGlobalOptions>;
+  dryRun: boolean;
+  seedOnly: boolean;
+  scannedInvoices: number;
+  enabledEvents: string[];
+  statePath: string;
+  channelUrl: string;
+  events: ReturnType<typeof detectInvoiceEvents>["events"];
+  sentCount: number;
+}): void {
+  const summary = {
+    dryRun: opts.dryRun,
+    seedOnly: opts.seedOnly,
+    scannedInvoices: opts.scannedInvoices,
+    enabledEvents: opts.enabledEvents,
+    statePath: opts.statePath,
+    targetChannelUrl: opts.channelUrl,
+    eventsDetected: opts.events.length,
+    notificationsSent: opts.sentCount,
+    events: opts.events.map((e) => ({
+      type: e.type,
+      idempotencyKey: e.idempotencyKey,
+      invoiceNumber: e.data.invoiceNumber ?? null,
+      amount: e.data.amount ?? null,
+      status: e.data.status ?? null,
+    })),
+  };
+  if (opts.globals.json) {
+    writeJson(summary);
+    return;
+  }
+  if (opts.seedOnly) {
+    const verb = opts.dryRun ? "[DRY-RUN] Would seed" : "Seeded";
+    writeStdout(
+      `${verb} ${opts.scannedInvoices} Mercury invoice(s) into ${opts.statePath} (no alerts sent).`,
+    );
+    return;
+  }
+  const prefix = opts.dryRun ? "[DRY-RUN] " : "";
+  writeStdout(
+    `${prefix}Scanned ${opts.scannedInvoices} Mercury invoice(s) | ${opts.events.length} event(s) detected | ${opts.sentCount} notification(s) sent.`,
+  );
+  for (const ev of summary.events) {
+    const amt = ev.amount !== null ? formatUsd(ev.amount) : "-";
+    writeStdout(
+      `  • ${ev.type} | ${String(ev.invoiceNumber ?? "-")} | ${amt} | status: ${String(ev.status ?? "-")}`,
+    );
+  }
+}
+
 export function createMercuryCommand(): Command {
   const mercury = new Command("mercury")
     .description(
@@ -94,118 +336,7 @@ Tip: For standard accounts, customers, transactions, or webhook CRUD, run \`merc
       "Expose real account/routing numbers instead of virtual",
       false,
     )
-    .action(
-      async (
-        opts: {
-          payload: string;
-          customerId?: string;
-          destinationAccountId?: string;
-          sendNow: boolean;
-          enableAchDebit: boolean;
-          enableCard: boolean;
-          useRealAccountNumber: boolean;
-        },
-        cmd: Command,
-      ) => {
-        const { globals, config, client } = getContext(cmd);
-        const payloadPath = resolve(opts.payload);
-        let parsedJson: unknown;
-        try {
-          parsedJson = JSON.parse(readFileSync(payloadPath, "utf8"));
-        } catch (err) {
-          throw new ValidationError(
-            `Invalid JSON in payload file '${payloadPath}': ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-
-        const validated = InvoicePayloadSchema.safeParse(parsedJson);
-        if (!validated.success) {
-          const details = validated.error.issues
-            .map((i) => `${i.path.join(".") || "payload"}: ${i.message}`)
-            .join("; ");
-          throw new ValidationError(`Invalid invoice payload: ${details}`);
-        }
-
-        const payload: InvoicePayload = validated.data;
-        const customerId =
-          opts.customerId ?? payload.customer_id ?? (globals.dryRun ? "<CUSTOMER_ID>" : undefined);
-        const destinationAccountId =
-          opts.destinationAccountId ??
-          payload.destination_account_id ??
-          config.mercury.destinationAccountId ??
-          (globals.dryRun ? "<ACCOUNT_ID>" : undefined);
-
-        const cliArgs = buildCreateInvoiceArgs(payload, {
-          customerId,
-          destinationAccountId,
-          sendNow: opts.sendNow,
-          enableAchDebit: opts.enableAchDebit,
-          enableCard: opts.enableCard,
-          useRealAccountNumber: opts.useRealAccountNumber,
-        });
-
-        if (globals.dryRun) {
-          const preview = {
-            dryRun: true,
-            invoiceNumber: payload.invoice_number,
-            dueDate: payload.due_date,
-            lineItems: payload.line_items,
-            args: cliArgs,
-          };
-          if (globals.json) {
-            writeJson(preview);
-            return;
-          }
-          logger.info(preview, "[DRY-RUN] Validated Mercury invoice preview");
-          return;
-        }
-
-        const created = await client.createInvoice(payload, {
-          customerId,
-          destinationAccountId,
-          sendNow: opts.sendNow,
-          enableAchDebit: opts.enableAchDebit,
-          enableCard: opts.enableCard,
-          useRealAccountNumber: opts.useRealAccountNumber,
-        });
-
-        const wasSent = opts.sendNow || payload.send_email_option === "SendNow";
-        if (
-          wasSent &&
-          config.discord.mercuryWebhookUrl &&
-          config.notifications.enabledEvents.includes("invoice.sent")
-        ) {
-          try {
-            const registry = createDefaultMercuryRegistry();
-            const event = buildInvoiceLifecycleEvent("invoice.sent", {
-              invoiceId: created.id,
-              invoiceNumber: created.invoiceNumber ?? payload.invoice_number,
-              amount: extractInvoiceAmount(created),
-              dueDate: created.dueDate ?? payload.due_date,
-              status: created.status ?? "open",
-              customerName: payload.client_name,
-              customerEmail: payload.client_email,
-            });
-            await sendDiscordWebhook(
-              config.discord.mercuryWebhookUrl,
-              registry.formatForDiscord(event, { mentionUserId: config.discord.mentionUserId }),
-            );
-          } catch (err) {
-            logger.warn(
-              `Invoice created, but failed to send Discord notification: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-        }
-
-        if (globals.json) {
-          writeJson(created);
-        } else {
-          writeStdout(
-            `Created invoice ${created.invoiceNumber ?? payload.invoice_number} (ID: ${created.id})`,
-          );
-        }
-      },
-    );
+    .action(handleCreateInvoiceAction);
 
   mercury
     .command("sync-ledger")
@@ -340,43 +471,16 @@ Tip: For standard accounts, customers, transactions, or webhook CRUD, run \`merc
         cmd: Command,
       ) => {
         const { globals, config, client } = getContext(cmd);
-        const channelUrl = buildDiscordChannelUrl(
-          config.discord.guildId,
-          config.discord.mercuryChannelId,
+        const { channelUrl, mentionUserId, discordWebhookUrl } = resolveMercuryDiscordOptions(
+          opts.webhookUrl,
+          opts.mentionUserId,
+          config,
+          !(opts.seed || globals.dryRun),
         );
-        const rawUserId = opts.mentionUserId ?? config.discord.mentionUserId;
-        const mentionUserId = rawUserId ? validateDiscordUserId(rawUserId) : undefined;
-        const rawWebhookUrl = opts.webhookUrl ?? config.discord.mercuryWebhookUrl;
-        const discordWebhookUrl = rawWebhookUrl
-          ? validateDiscordWebhookUrl(rawWebhookUrl)
-          : undefined;
-
-        if (!opts.seed && !globals.dryRun && !discordWebhookUrl) {
-          throw new ValidationError(
-            "Missing Discord webhook URL for Mercury invoice notifications.",
-            `Create a webhook in ${channelUrl} (Channel Settings -> Integrations -> Webhooks -> New Webhook) and pass --webhook-url or set DAAS_MERCURY_DISCORD_WEBHOOK_URL.`,
-          );
-        }
-
         const registry = createDefaultMercuryRegistry();
 
         if (opts.testPing) {
-          if (globals.dryRun) {
-            const preview = { dryRun: true, action: "notify-invoices.test-ping", channelUrl };
-            if (globals.json) writeJson(preview);
-            else logger.info(preview, "[DRY-RUN] Would send test ping to Discord");
-            return;
-          }
-          await sendDiscordWebhook(
-            discordWebhookUrl as string,
-            buildDiscordPayload({
-              mentionUserId,
-              username: "Mercury",
-              content: `Mercury invoice notifications connected for ${channelUrl}`,
-            }),
-          );
-          if (globals.json) writeJson({ ok: true, testPingSent: true, channelUrl });
-          else writeStdout(`Sent test ping to ${channelUrl}`);
+          await handleMercuryTestPing(globals, discordWebhookUrl, mentionUserId, channelUrl);
           return;
         }
 
@@ -387,64 +491,35 @@ Tip: For standard accounts, customers, transactions, or webhook CRUD, run \`merc
         const statePath = resolveNotificationStatePath(
           opts.statePath ?? config.notifications.statePath,
         );
-        const state = loadNotificationState(statePath);
         const invoices = await client.listInvoices(limit);
+        const { events, nextState } = detectInvoiceEvents(
+          invoices,
+          loadNotificationState(statePath),
+          { enabledEvents, seedOnly: opts.seed },
+        );
 
-        const { events, nextState } = detectInvoiceEvents(invoices, state, {
-          enabledEvents,
+        const sentCount = await dispatchInvoiceNotifications({
+          dryRun: globals.dryRun,
           seedOnly: opts.seed,
+          events,
+          nextState,
+          statePath,
+          discordWebhookUrl,
+          mentionUserId,
+          registry,
         });
 
-        let sentCount = 0;
-        if (!globals.dryRun && !opts.seed) {
-          for (const ev of events) {
-            await sendDiscordWebhook(
-              discordWebhookUrl as string,
-              registry.formatForDiscord(ev, { mentionUserId }),
-            );
-            sentCount += 1;
-          }
-          saveNotificationState(statePath, nextState);
-        } else if (opts.seed && !globals.dryRun) {
-          saveNotificationState(statePath, nextState);
-        }
-
-        const summary = {
+        printNotifyInvoicesSummary({
+          globals,
           dryRun: globals.dryRun,
           seedOnly: opts.seed,
           scannedInvoices: invoices.length,
           enabledEvents,
           statePath,
-          targetChannelUrl: channelUrl,
-          eventsDetected: events.length,
-          notificationsSent: sentCount,
-          events: events.map((e) => ({
-            type: e.type,
-            idempotencyKey: e.idempotencyKey,
-            invoiceNumber: e.data.invoiceNumber ?? null,
-            amount: e.data.amount ?? null,
-            status: e.data.status ?? null,
-          })),
-        };
-
-        if (globals.json) {
-          writeJson(summary);
-          return;
-        }
-        if (opts.seed) {
-          writeStdout(
-            `${globals.dryRun ? "[DRY-RUN] Would seed" : "Seeded"} ${invoices.length} Mercury invoice(s) into ${statePath} (no alerts sent).`,
-          );
-          return;
-        }
-        writeStdout(
-          `${globals.dryRun ? "[DRY-RUN] " : ""}Scanned ${invoices.length} Mercury invoice(s) | ${events.length} event(s) detected | ${sentCount} notification(s) sent.`,
-        );
-        for (const ev of summary.events) {
-          writeStdout(
-            `  • ${ev.type} | ${String(ev.invoiceNumber ?? "-")} | ${ev.amount !== null ? formatUsd(ev.amount) : "-"} | status: ${String(ev.status ?? "-")}`,
-          );
-        }
+          channelUrl,
+          events,
+          sentCount,
+        });
       },
     );
 
@@ -488,21 +563,12 @@ Tip: For standard accounts, customers, transactions, or webhook CRUD, run \`merc
         cmd: Command,
       ) => {
         const { config, client } = getContext(cmd);
-        const channelUrl = buildDiscordChannelUrl(
-          config.discord.guildId,
-          config.discord.mercuryChannelId,
+        const { channelUrl, mentionUserId, discordWebhookUrl } = resolveMercuryDiscordOptions(
+          opts.webhookUrl,
+          opts.mentionUserId,
+          config,
+          true,
         );
-        const rawWebhookUrl = opts.webhookUrl ?? config.discord.mercuryWebhookUrl;
-        if (!rawWebhookUrl) {
-          throw new ValidationError(
-            "Missing Discord webhook URL for Mercury notifications.",
-            `Create a webhook in ${channelUrl} (Channel Settings -> Integrations -> Webhooks -> New Webhook) and pass --webhook-url or set DAAS_MERCURY_DISCORD_WEBHOOK_URL.`,
-          );
-        }
-
-        const discordWebhookUrl = validateDiscordWebhookUrl(rawWebhookUrl);
-        const rawUserId = opts.mentionUserId ?? config.discord.mentionUserId;
-        const mentionUserId = rawUserId ? validateDiscordUserId(rawUserId) : undefined;
         const port = parsePositiveInt(opts.port, "--port");
         const secret = opts.secret ?? config.notifications.webhookSecret;
         const enabledEvents = opts.events
@@ -520,7 +586,7 @@ Tip: For standard accounts, customers, transactions, or webhook CRUD, run \`merc
         }
 
         const server = createMercuryWebhookServer({
-          discordWebhookUrl,
+          discordWebhookUrl: discordWebhookUrl as string,
           mentionUserId,
           webhookSecret: secret,
           path: opts.path,
@@ -536,7 +602,7 @@ Tip: For standard accounts, customers, transactions, or webhook CRUD, run \`merc
                 });
                 for (const ev of events) {
                   await sendDiscordWebhook(
-                    discordWebhookUrl,
+                    discordWebhookUrl as string,
                     registry.formatForDiscord(ev, { mentionUserId }),
                   );
                   logger.info(`Forwarded ${ev.type} (${ev.idempotencyKey}) to Discord`);

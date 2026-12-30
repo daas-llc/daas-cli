@@ -21,6 +21,114 @@ function parseStorage(raw: string): BitwardenStorageMode {
   return raw as BitwardenStorageMode;
 }
 
+interface GhSecretsActionOpts {
+  folder: string;
+  storage: string;
+  put?: string;
+  file?: string;
+  stdin: boolean;
+  notes?: string;
+  vars: boolean;
+  restore: boolean;
+}
+
+async function runPutAction(
+  repo: string | undefined,
+  opts: GhSecretsActionOpts,
+  storage: BitwardenStorageMode,
+  globals: ReturnType<typeof getGlobalOptions>,
+): Promise<void> {
+  const result = await putOneOffSecretInBitwarden({
+    repo,
+    folder: opts.folder,
+    storage,
+    name: opts.put as string,
+    file: opts.file,
+    fromStdin: opts.stdin,
+    notes: opts.notes,
+    dryRun: globals.dryRun,
+  });
+  if (globals.json) {
+    writeJson(result);
+    return;
+  }
+  if (result.dryRun) {
+    logger.info(
+      { itemTitle: result.itemTitle, folder: result.folder, filename: result.filename },
+      "[DRY-RUN] Would save one-off item in Bitwarden",
+    );
+    return;
+  }
+  const verb = result.action === "updated" ? "Updated" : "Created";
+  writeStdout(
+    `${verb} '${result.itemTitle}' in folder '${result.folder}' (${result.storageUsed}).`,
+  );
+}
+
+async function runRestoreAction(
+  repo: string | undefined,
+  opts: GhSecretsActionOpts,
+  globals: ReturnType<typeof getGlobalOptions>,
+): Promise<void> {
+  const result = await restoreGitHubSecretsFromBitwarden({
+    repo,
+    folder: opts.folder,
+    includeVars: opts.vars,
+    dryRun: globals.dryRun,
+  });
+  if (globals.json) {
+    writeJson(result);
+    return;
+  }
+  if (result.cancelled) {
+    logger.warn("Restore cancelled by user.");
+    return;
+  }
+  const verb = result.dryRun ? "[DRY-RUN] Would restore" : "Restored";
+  writeStdout(
+    `${verb} ${result.restoredSecrets} secret(s) and ${result.restoredVariables} variable(s) for ${result.repository} (backup ${result.backedUpAt}).`,
+  );
+}
+
+async function runBackupAction(
+  repo: string | undefined,
+  opts: GhSecretsActionOpts,
+  storage: BitwardenStorageMode,
+  globals: ReturnType<typeof getGlobalOptions>,
+): Promise<void> {
+  const result = await backupGitHubSecretsToBitwarden({
+    repo,
+    folder: opts.folder,
+    storage,
+    includeVars: opts.vars,
+    dryRun: globals.dryRun,
+  });
+  if (globals.json) {
+    writeJson(result);
+    return;
+  }
+  if (result.dryRun) {
+    logger.info(
+      {
+        repository: result.repository,
+        folder: result.folder,
+        repoSecrets: result.discovery.repository_secrets.length,
+        environments: result.discovery.environments.length,
+      },
+      "[DRY-RUN] Backup preview ready — no secrets prompted or written",
+    );
+    return;
+  }
+  if (result.action === "skipped") {
+    logger.warn("No secrets or variables backed up.");
+    return;
+  }
+  const verb = result.action === "updated" ? "Updated" : "Created";
+  writeStdout(
+    `${verb} '${result.repository}' in folder '${result.folder}' (${result.storageUsed}) with ${result.capturedSecrets} secret(s).`,
+  );
+}
+
 export function createGhSecretsToBwCommand(): Command {
   return new Command("gh-secrets-to-bw")
     .description(
@@ -44,110 +152,25 @@ Examples:
   $ daas gh-secrets-to-bw daas-llc/daas-cli --put PAGES_DEPLOY_KEY --file ~/.ssh/id_ed25519
 `,
     )
-    .action(
-      async (
-        repo: string | undefined,
-        opts: {
-          folder: string;
-          storage: string;
-          put?: string;
-          file?: string;
-          stdin: boolean;
-          notes?: string;
-          vars: boolean;
-          restore: boolean;
-        },
-        cmd: Command,
-      ) => {
-        const globals = getGlobalOptions(cmd);
-        const storage = parseStorage(opts.storage);
+    .action(async (repo: string | undefined, opts: GhSecretsActionOpts, cmd: Command) => {
+      const globals = getGlobalOptions(cmd);
+      const storage = parseStorage(opts.storage);
 
-        if (opts.put && opts.restore) {
-          throw new ValidationError("Cannot combine --put and --restore.");
-        }
-        if ((opts.file || opts.stdin || opts.notes) && !opts.put) {
-          throw new ValidationError("--file, --stdin, and --notes require --put <name>.");
-        }
+      if (opts.put && opts.restore) {
+        throw new ValidationError("Cannot combine --put and --restore.");
+      }
+      if ((opts.file || opts.stdin || opts.notes) && !opts.put) {
+        throw new ValidationError("--file, --stdin, and --notes require --put <name>.");
+      }
 
-        if (opts.put) {
-          const result = await putOneOffSecretInBitwarden({
-            repo,
-            folder: opts.folder,
-            storage,
-            name: opts.put,
-            file: opts.file,
-            fromStdin: opts.stdin,
-            notes: opts.notes,
-            dryRun: globals.dryRun,
-          });
-          if (globals.json) {
-            writeJson(result);
-            return;
-          }
-          if (result.dryRun) {
-            logger.info(
-              { itemTitle: result.itemTitle, folder: result.folder, filename: result.filename },
-              "[DRY-RUN] Would save one-off item in Bitwarden",
-            );
-            return;
-          }
-          writeStdout(
-            `${result.action === "updated" ? "Updated" : "Created"} '${result.itemTitle}' in folder '${result.folder}' (${result.storageUsed}).`,
-          );
-          return;
-        }
-
-        if (opts.restore) {
-          const result = await restoreGitHubSecretsFromBitwarden({
-            repo,
-            folder: opts.folder,
-            includeVars: opts.vars,
-            dryRun: globals.dryRun,
-          });
-          if (globals.json) {
-            writeJson(result);
-            return;
-          }
-          if (result.cancelled) {
-            logger.warn("Restore cancelled by user.");
-            return;
-          }
-          writeStdout(
-            `${result.dryRun ? "[DRY-RUN] Would restore" : "Restored"} ${result.restoredSecrets} secret(s) and ${result.restoredVariables} variable(s) for ${result.repository} (backup ${result.backedUpAt}).`,
-          );
-          return;
-        }
-
-        const result = await backupGitHubSecretsToBitwarden({
-          repo,
-          folder: opts.folder,
-          storage,
-          includeVars: opts.vars,
-          dryRun: globals.dryRun,
-        });
-        if (globals.json) {
-          writeJson(result);
-          return;
-        }
-        if (result.dryRun) {
-          logger.info(
-            {
-              repository: result.repository,
-              folder: result.folder,
-              repoSecrets: result.discovery.repository_secrets.length,
-              environments: result.discovery.environments.length,
-            },
-            "[DRY-RUN] Backup preview ready — no secrets prompted or written",
-          );
-          return;
-        }
-        if (result.action === "skipped") {
-          logger.warn("No secrets or variables backed up.");
-          return;
-        }
-        writeStdout(
-          `${result.action === "updated" ? "Updated" : "Created"} '${result.repository}' in folder '${result.folder}' (${result.storageUsed}) with ${result.capturedSecrets} secret(s).`,
-        );
-      },
-    );
+      if (opts.put) {
+        await runPutAction(repo, opts, storage, globals);
+        return;
+      }
+      if (opts.restore) {
+        await runRestoreAction(repo, opts, globals);
+        return;
+      }
+      await runBackupAction(repo, opts, storage, globals);
+    });
 }

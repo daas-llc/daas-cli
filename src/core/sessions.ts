@@ -162,6 +162,47 @@ export interface SessionWorkflowOptions {
   now?: Date;
 }
 
+async function resolveMercuryCustomer(opts: {
+  mercury: MercuryClient;
+  attendee: { name: string; email: string };
+  customerIdOverride?: string;
+  dryRun?: boolean;
+}): Promise<{ customerId: string; customerCreated: boolean }> {
+  const override = opts.customerIdOverride?.trim();
+  if (override) return { customerId: override, customerCreated: false };
+  if (opts.dryRun) {
+    const existingCustomer = await safeFindCustomer(opts.mercury, opts.attendee.email);
+    return {
+      customerId: existingCustomer?.id ?? "<NEW_CUSTOMER_ID>",
+      customerCreated: !existingCustomer,
+    };
+  }
+  const existingCustomer = await opts.mercury.findCustomerByEmail(opts.attendee.email);
+  if (existingCustomer) return { customerId: existingCustomer.id, customerCreated: false };
+  const created = await opts.mercury.createCustomer(opts.attendee.name, opts.attendee.email);
+  return { customerId: created.id, customerCreated: true };
+}
+
+function resolveSessionAmountAndAccount(
+  destinationAccountId: string | undefined,
+  amountOverride: number | undefined,
+  defaultPriceUsd: number,
+  dryRun?: boolean,
+): { destAccountId: string; amountUsd: number } {
+  const destAccountId = destinationAccountId?.trim() || (dryRun ? "<MERCURY_ACCOUNT_ID>" : "");
+  if (!destAccountId) {
+    throw new ValidationError(
+      "Missing Mercury destination account ID.",
+      "Pass --destination-account-id, set DAAS_MERCURY_ACCOUNT_ID, or add mercury.destinationAccountId to config.",
+    );
+  }
+  const amountUsd = amountOverride ?? defaultPriceUsd;
+  if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
+    throw new ValidationError(`Invalid session price '${amountUsd}'. Expected positive amount.`);
+  }
+  return { destAccountId, amountUsd };
+}
+
 /**
  * Invoice a single Cal.com booking in Mercury (idempotent via ledger).
  */
@@ -188,31 +229,22 @@ export async function invoiceBooking(
   if (existing) {
     return { entry: existing, customerCreated: false, alreadyTracked: true };
   }
-
   const attendee = getPrimaryAttendee(booking);
   if (!attendee) {
     throw new ValidationError(`Booking '${booking.uid}' has no attendee email address.`);
   }
-
-  const destAccountId =
-    opts.destinationAccountId?.trim() || (opts.dryRun ? "<MERCURY_ACCOUNT_ID>" : "");
-  if (!destAccountId) {
-    throw new ValidationError(
-      "Missing Mercury destination account ID.",
-      "Pass --destination-account-id, set DAAS_MERCURY_ACCOUNT_ID, or add mercury.destinationAccountId to config.",
-    );
-  }
+  const { destAccountId, amountUsd } = resolveSessionAmountAndAccount(
+    opts.destinationAccountId,
+    opts.amountOverride,
+    opts.sessionConfig.priceUsd,
+    opts.dryRun,
+  );
 
   const now = opts.now ?? new Date();
   const nowIso = now.toISOString();
   const todayIso = nowIso.slice(0, 10);
   const start = getBookingStart(booking);
   const end = getBookingEnd(booking);
-  const amountUsd = opts.amountOverride ?? opts.sessionConfig.priceUsd;
-  if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
-    throw new ValidationError(`Invalid session price '${amountUsd}'. Expected positive amount.`);
-  }
-
   const dueDate =
     opts.dueDateOverride ??
     computeSessionDueDate(start, {
@@ -220,21 +252,12 @@ export async function invoiceBooking(
       defaultDueDaysFromNow: opts.sessionConfig.defaultDueDaysFromNow,
       now,
     });
-
   const invoiceNumber = buildSessionInvoiceNumber(
     opts.sessionConfig.invoicePrefix,
     booking.uid,
     todayIso,
   );
-
   const sessionDateLabel = start ? start.slice(0, 10) : todayIso;
-  const lineItemName = `${opts.sessionConfig.lineItemPrefix} (${sessionDateLabel})`;
-  const memoParts = [
-    opts.sessionConfig.payerMemo ??
-      "Thank you for booking! Your session will be confirmed on Cal.com once ACH payment is received.",
-    `Booking ref: ${booking.uid}`,
-  ];
-
   const payload: InvoicePayload = {
     invoice_number: invoiceNumber,
     client_name: attendee.name,
@@ -242,38 +265,28 @@ export async function invoiceBooking(
     invoice_date: todayIso,
     due_date: dueDate,
     currency_code: opts.sessionConfig.currencyCode,
-    payer_memo: memoParts.join(" — "),
+    payer_memo: [
+      opts.sessionConfig.payerMemo ??
+        "Thank you for booking! Your session will be confirmed on Cal.com once ACH payment is received.",
+      `Booking ref: ${booking.uid}`,
+    ].join(" — "),
     internal_note: `calcom_booking_uid=${booking.uid}`,
     send_email_option: opts.sendNow ? "SendNow" : opts.sessionConfig.sendEmailOption,
     line_items: [
       {
-        name: lineItemName,
+        name: `${opts.sessionConfig.lineItemPrefix} (${sessionDateLabel})`,
         unitPrice: amountUsd.toFixed(2),
         quantity: 1,
       },
     ],
   };
 
-  let customerId = opts.customerIdOverride?.trim() ?? "";
-  let customerCreated = false;
-
-  if (!customerId) {
-    if (opts.dryRun) {
-      const existingCustomer = await safeFindCustomer(opts.mercury, attendee.email);
-      customerId = existingCustomer?.id ?? "<NEW_CUSTOMER_ID>";
-      customerCreated = !existingCustomer;
-    } else {
-      const existingCustomer = await opts.mercury.findCustomerByEmail(attendee.email);
-      if (existingCustomer) {
-        customerId = existingCustomer.id;
-      } else {
-        const created = await opts.mercury.createCustomer(attendee.name, attendee.email);
-        customerId = created.id;
-        customerCreated = true;
-      }
-    }
-  }
-
+  const { customerId, customerCreated } = await resolveMercuryCustomer({
+    mercury: opts.mercury,
+    attendee,
+    customerIdOverride: opts.customerIdOverride,
+    dryRun: opts.dryRun,
+  });
   let mercuryInvoiceId = "<DRY_RUN_INVOICE_ID>";
   if (!opts.dryRun) {
     const invoice = await opts.mercury.createInvoice(payload, {
@@ -304,11 +317,9 @@ export async function invoiceBooking(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
-
   if (!opts.dryRun) {
     ledger.entries[booking.uid] = entry;
   }
-
   return { entry, customerCreated, alreadyTracked: false };
 }
 
@@ -323,10 +334,130 @@ async function safeFindCustomer(
   }
 }
 
+async function reconcilePaidEntry(
+  entry: SessionLedgerEntry,
+  paidAmountUsd: number,
+  opts: { calcom: CalcomClient; autoConfirm: boolean; dryRun?: boolean; nowIso: string },
+): Promise<"confirmed" | "pending"> {
+  if (!opts.dryRun) {
+    entry.paidAmountUsd = paidAmountUsd;
+    entry.status = "paid";
+    entry.updatedAt = opts.nowIso;
+  }
+  if (!opts.autoConfirm) return "pending";
+  if (!opts.dryRun) {
+    await opts.calcom.confirmBooking(entry.bookingUid);
+    entry.status = "confirmed";
+    entry.confirmedAt = opts.nowIso;
+    entry.updatedAt = opts.nowIso;
+  }
+  return "confirmed";
+}
+
 /**
  * Reconcile all tracked `invoiced` sessions against Mercury payments and invoice status.
  * Automatically confirms paid bookings on Cal.com and optionally cancels unpaid overdue ones.
  */
+async function reconcileUnpaidEntry(
+  entry: SessionLedgerEntry,
+  isCancelledExternally: boolean,
+  opts: { calcom: CalcomClient; mercury: MercuryClient; dryRun?: boolean; nowIso: string },
+): Promise<{ bookingUid: string; invoiceNumber: string; dueDate: string }> {
+  const reason = isCancelledExternally
+    ? "Associated Mercury invoice was cancelled"
+    : `Invoice ${entry.invoiceNumber} remained unpaid past due date ${entry.dueDate}`;
+  if (!opts.dryRun) {
+    if (!isCancelledExternally) await opts.mercury.cancelInvoice(entry.mercuryInvoiceId);
+    await opts.calcom.declineBooking(entry.bookingUid, reason);
+    entry.status = "cancelled";
+    entry.cancelledAt = opts.nowIso;
+    entry.cancelReason = reason;
+    entry.updatedAt = opts.nowIso;
+  }
+  return {
+    bookingUid: entry.bookingUid,
+    invoiceNumber: entry.invoiceNumber,
+    dueDate: entry.dueDate,
+  };
+}
+
+async function reconcileSingleEntry(
+  entry: SessionLedgerEntry,
+  opts: {
+    calcom: CalcomClient;
+    mercury: MercuryClient;
+    autoConfirm: boolean;
+    cancelUnpaid: boolean;
+    dryRun?: boolean;
+    nowIso: string;
+    todayIso: string;
+  },
+): Promise<
+  | {
+      kind: "confirmed";
+      item: { bookingUid: string; invoiceNumber: string; paidAmountUsd: number };
+    }
+  | {
+      kind: "pending";
+      item: {
+        bookingUid: string;
+        invoiceNumber: string;
+        dueDate: string;
+        paidAmountUsd: number;
+      };
+    }
+  | { kind: "cancelled"; item: { bookingUid: string; invoiceNumber: string; dueDate: string } }
+> {
+  const [invoice, payments] = await Promise.all([
+    opts.mercury.getInvoice(entry.mercuryInvoiceId),
+    opts.mercury.getInvoicePayments(entry.mercuryInvoiceId),
+  ]);
+  const paidTotal = sumPaymentAmounts(payments);
+  const invoiceStatus = (invoice.status ?? "").toLowerCase();
+  const isPaid =
+    entry.status === "paid" || paidTotal >= entry.amountUsd - 0.009 || invoiceStatus === "paid";
+
+  if (isPaid) {
+    const paidAmountUsd = Math.max(paidTotal, entry.amountUsd);
+    const outcome = await reconcilePaidEntry(entry, paidAmountUsd, opts);
+    return outcome === "confirmed"
+      ? {
+          kind: "confirmed",
+          item: { bookingUid: entry.bookingUid, invoiceNumber: entry.invoiceNumber, paidAmountUsd },
+        }
+      : {
+          kind: "pending",
+          item: {
+            bookingUid: entry.bookingUid,
+            invoiceNumber: entry.invoiceNumber,
+            dueDate: entry.dueDate,
+            paidAmountUsd,
+          },
+        };
+  }
+
+  const isCancelledExternally = invoiceStatus === "cancelled" || invoiceStatus === "void";
+  if (opts.cancelUnpaid && (entry.dueDate < opts.todayIso || isCancelledExternally)) {
+    return {
+      kind: "cancelled",
+      item: await reconcileUnpaidEntry(entry, isCancelledExternally, opts),
+    };
+  }
+  if (!opts.dryRun) {
+    entry.paidAmountUsd = paidTotal;
+    entry.updatedAt = opts.nowIso;
+  }
+  return {
+    kind: "pending",
+    item: {
+      bookingUid: entry.bookingUid,
+      invoiceNumber: entry.invoiceNumber,
+      dueDate: entry.dueDate,
+      paidAmountUsd: paidTotal,
+    },
+  };
+}
+
 export async function reconcileSessions(
   ledger: SessionLedger,
   opts: {
@@ -347,12 +478,16 @@ export async function reconcileSessions(
   }>;
   cancelledUnpaid: Array<{ bookingUid: string; invoiceNumber: string; dueDate: string }>;
 }> {
-  const now = opts.now ?? new Date();
-  const nowIso = now.toISOString();
-  const todayIso = nowIso.slice(0, 10);
-  const autoConfirm = opts.autoConfirm ?? true;
-  const cancelUnpaid = opts.cancelUnpaid ?? false;
-
+  const nowIso = (opts.now ?? new Date()).toISOString();
+  const ctx = {
+    calcom: opts.calcom,
+    mercury: opts.mercury,
+    autoConfirm: opts.autoConfirm ?? true,
+    cancelUnpaid: opts.cancelUnpaid ?? false,
+    dryRun: opts.dryRun,
+    nowIso,
+    todayIso: nowIso.slice(0, 10),
+  };
   const confirmed: Array<{ bookingUid: string; invoiceNumber: string; paidAmountUsd: number }> = [];
   const stillPending: Array<{
     bookingUid: string;
@@ -364,82 +499,10 @@ export async function reconcileSessions(
 
   for (const entry of Object.values(ledger.entries)) {
     if (entry.status !== "invoiced" && entry.status !== "paid") continue;
-
-    const [invoice, payments] = await Promise.all([
-      opts.mercury.getInvoice(entry.mercuryInvoiceId),
-      opts.mercury.getInvoicePayments(entry.mercuryInvoiceId),
-    ]);
-
-    const paidTotal = sumPaymentAmounts(payments);
-    const invoiceStatus = (invoice.status ?? "").toLowerCase();
-    const isPaid =
-      entry.status === "paid" || paidTotal >= entry.amountUsd - 0.009 || invoiceStatus === "paid";
-
-    if (isPaid) {
-      if (!opts.dryRun) {
-        entry.paidAmountUsd = Math.max(paidTotal, entry.amountUsd);
-        entry.status = "paid";
-        entry.updatedAt = nowIso;
-      }
-
-      if (autoConfirm) {
-        if (!opts.dryRun) {
-          await opts.calcom.confirmBooking(entry.bookingUid);
-          entry.status = "confirmed";
-          entry.confirmedAt = nowIso;
-          entry.updatedAt = nowIso;
-        }
-        confirmed.push({
-          bookingUid: entry.bookingUid,
-          invoiceNumber: entry.invoiceNumber,
-          paidAmountUsd: Math.max(paidTotal, entry.amountUsd),
-        });
-      } else {
-        stillPending.push({
-          bookingUid: entry.bookingUid,
-          invoiceNumber: entry.invoiceNumber,
-          dueDate: entry.dueDate,
-          paidAmountUsd: Math.max(paidTotal, entry.amountUsd),
-        });
-      }
-      continue;
-    }
-
-    const isCancelledExternally = invoiceStatus === "cancelled" || invoiceStatus === "void";
-    const isOverdue = entry.dueDate < todayIso;
-
-    if (cancelUnpaid && (isOverdue || isCancelledExternally)) {
-      const reason = isCancelledExternally
-        ? "Associated Mercury invoice was cancelled"
-        : `Invoice ${entry.invoiceNumber} remained unpaid past due date ${entry.dueDate}`;
-      if (!opts.dryRun) {
-        if (!isCancelledExternally) {
-          await opts.mercury.cancelInvoice(entry.mercuryInvoiceId);
-        }
-        await opts.calcom.declineBooking(entry.bookingUid, reason);
-        entry.status = "cancelled";
-        entry.cancelledAt = nowIso;
-        entry.cancelReason = reason;
-        entry.updatedAt = nowIso;
-      }
-      cancelledUnpaid.push({
-        bookingUid: entry.bookingUid,
-        invoiceNumber: entry.invoiceNumber,
-        dueDate: entry.dueDate,
-      });
-      continue;
-    }
-
-    if (!opts.dryRun) {
-      entry.paidAmountUsd = paidTotal;
-      entry.updatedAt = nowIso;
-    }
-    stillPending.push({
-      bookingUid: entry.bookingUid,
-      invoiceNumber: entry.invoiceNumber,
-      dueDate: entry.dueDate,
-      paidAmountUsd: paidTotal,
-    });
+    const outcome = await reconcileSingleEntry(entry, ctx);
+    if (outcome.kind === "confirmed") confirmed.push(outcome.item);
+    else if (outcome.kind === "cancelled") cancelledUnpaid.push(outcome.item);
+    else stillPending.push(outcome.item);
   }
 
   return { confirmed, stillPending, cancelledUnpaid };

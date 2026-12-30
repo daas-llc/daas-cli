@@ -136,10 +136,10 @@ describe("core/calcom helpers", () => {
     const calls: string[][] = [];
     const client = new CalcomClient({
       binary: "calcom",
-      runner: async (_bin, args) => {
+      runner: (_bin, args) => {
         calls.push([...args]);
         if (args[1] === "list") {
-          return {
+          return Promise.resolve({
             status: 0,
             stdout: JSON.stringify({
               data: [
@@ -147,13 +147,13 @@ describe("core/calcom helpers", () => {
               ],
             }),
             stderr: "",
-          };
+          });
         }
-        return {
+        return Promise.resolve({
           status: 0,
           stdout: JSON.stringify({ data: { id: "wh-existing", active: true } }),
           stderr: "",
-        };
+        });
       },
     });
     const res = await client.upsertWebhook({
@@ -172,16 +172,16 @@ describe("core/calcom helpers", () => {
     const calls: string[][] = [];
     const client = new CalcomClient({
       binary: "calcom",
-      runner: async (_bin, args) => {
+      runner: (_bin, args) => {
         calls.push([...args]);
         if (args[1] === "list") {
-          return { status: 0, stdout: JSON.stringify({ data: [] }), stderr: "" };
+          return Promise.resolve({ status: 0, stdout: JSON.stringify({ data: [] }), stderr: "" });
         }
-        return {
+        return Promise.resolve({
           status: 0,
           stdout: JSON.stringify({ data: { id: "wh-new", active: true } }),
           stderr: "",
-        };
+        });
       },
     });
     const res = await client.upsertWebhook({

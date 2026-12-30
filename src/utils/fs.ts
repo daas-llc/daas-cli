@@ -16,6 +16,14 @@ import { ValidationError } from "./errors.js";
 
 const tempFilesToClean = new Set<string>();
 
+function assertInsideBase(realCandidate: string, realBase: string, label: string): void {
+  if (realCandidate !== realBase && !realCandidate.startsWith(`${realBase}${sep}`)) {
+    throw new ValidationError(
+      `${label} '${realCandidate}' escapes allowed directory '${realBase}'.`,
+    );
+  }
+}
+
 /**
  * Resolve a user-supplied path and ensure it stays within `allowedBaseDir`.
  * Guards against `..` traversal and symlink escapes when the target (or parent) exists.
@@ -32,34 +40,16 @@ export function resolveSafePath(userPath: string, allowedBaseDir: string): strin
     );
   }
 
-  // Symlink guard on existing target
   if (existsSync(candidate)) {
-    const stat = lstatSync(candidate);
-    if (stat.isSymbolicLink()) {
-      throw new ValidationError(
-        `Refusing to operate on symbolic link '${candidate}'.`,
-        "Use a regular file path instead of a symlink.",
-      );
-    }
+    assertNotSymlink(candidate);
     const realBase = existsSync(baseResolved) ? realpathSync(baseResolved) : baseResolved;
-    const realCandidate = realpathSync(candidate);
-    if (realCandidate !== realBase && !realCandidate.startsWith(`${realBase}${sep}`)) {
-      throw new ValidationError(
-        `Resolved path '${realCandidate}' escapes allowed directory '${realBase}'.`,
-      );
-    }
-  } else {
-    // Verify deepest existing ancestor doesn't escape via symlink
-    const parent = dirname(candidate);
-    if (existsSync(parent) && existsSync(baseResolved)) {
-      const realBase = realpathSync(baseResolved);
-      const realParent = realpathSync(parent);
-      if (realParent !== realBase && !realParent.startsWith(`${realBase}${sep}`)) {
-        throw new ValidationError(
-          `Parent directory '${realParent}' escapes allowed directory '${realBase}'.`,
-        );
-      }
-    }
+    assertInsideBase(realpathSync(candidate), realBase, "Resolved path");
+    return candidate;
+  }
+
+  const parent = dirname(candidate);
+  if (existsSync(parent) && existsSync(baseResolved)) {
+    assertInsideBase(realpathSync(parent), realpathSync(baseResolved), "Parent directory");
   }
 
   return candidate;

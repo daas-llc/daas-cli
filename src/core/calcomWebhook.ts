@@ -136,6 +136,39 @@ export function normalizeCalcomWebhookPayload(raw: Record<string, unknown>): Cal
   };
 }
 
+const DURATION_LABELS: Record<number, string> = {
+  15: "15-Min Intro Call",
+  60: "Paid Working Session",
+  90: "Deep-Dive Working Session",
+  180: "Half-Day Workshop",
+};
+
+function findCustomLabel(
+  candidates: readonly string[],
+  customProductMap?: Record<string, string>,
+): string | undefined {
+  if (!customProductMap) return undefined;
+  for (const candidate of candidates) {
+    const exact = customProductMap[candidate] ?? customProductMap[candidate.toLowerCase()];
+    if (exact?.trim()) return exact.trim();
+  }
+  return undefined;
+}
+
+function findRuleLabel(
+  candidates: readonly string[],
+  fallbackTitle: string | undefined,
+): string | undefined {
+  for (const candidate of candidates) {
+    if (/\bsecret\b/i.test(candidate)) {
+      return fallbackTitle ?? "Secret meeting";
+    }
+    const matched = DEFAULT_EVENT_LABEL_RULES.find((rule) => rule.match.test(candidate));
+    if (matched) return matched.label;
+  }
+  return undefined;
+}
+
 /**
  * Resolve a Cal.com booking to a human-readable event label.
  */
@@ -146,31 +179,16 @@ export function resolveEventLabel(
   const candidates = [data.eventTypeSlug, data.type, data.eventTypeTitle, data.title]
     .filter((v): v is string => Boolean(v?.trim()))
     .map((v) => v.trim());
+  const fallbackTitle = data.eventTypeTitle ?? data.title;
 
-  if (customProductMap) {
-    for (const candidate of candidates) {
-      const exact = customProductMap[candidate] ?? customProductMap[candidate.toLowerCase()];
-      if (exact?.trim()) return exact.trim();
-    }
-  }
-
-  for (const candidate of candidates) {
-    if (/\bsecret\b/i.test(candidate)) {
-      return data.eventTypeTitle ?? data.title ?? "Secret meeting";
-    }
-    for (const rule of DEFAULT_EVENT_LABEL_RULES) {
-      if (rule.match.test(candidate)) {
-        return rule.label;
-      }
-    }
-  }
-
-  if (data.length === 15) return "15-Min Intro Call";
-  if (data.length === 60) return "Paid Working Session";
-  if (data.length === 90) return "Deep-Dive Working Session";
-  if (data.length === 180) return "Half-Day Workshop";
-
-  return data.eventTypeTitle ?? data.title ?? data.type ?? "a meeting";
+  return (
+    findCustomLabel(candidates, customProductMap) ??
+    findRuleLabel(candidates, fallbackTitle) ??
+    (data.length !== undefined ? DURATION_LABELS[data.length] : undefined) ??
+    fallbackTitle ??
+    data.type ??
+    "a meeting"
+  );
 }
 
 export function getCalcomDurationMinutes(
@@ -271,6 +289,52 @@ export interface FormatCalcomDiscordOptions {
   autoInvoice?: AutoInvoiceResult;
 }
 
+function getEventReason(data: CalcomWebhookData): string | undefined {
+  if (data.triggerEvent === "BOOKING_REJECTED") return data.rejectionReason;
+  if (data.triggerEvent === "BOOKING_RESCHEDULED") return data.rescheduleReason;
+  return data.cancellationReason;
+}
+
+function formatAutoInvoiceField(
+  inv: AutoInvoiceResult,
+  bookingUid?: string,
+): DiscordEmbed["fields"] {
+  if (inv.status === "invoiced" && inv.invoiceNumber) {
+    const amount = inv.amountUsd !== undefined ? `$${inv.amountUsd.toFixed(2)}` : "";
+    const mode = inv.sendMode === "sent" ? "sent" : "draft (DontSend)";
+    const due = inv.dueDate ? ` · due ${inv.dueDate}` : "";
+    return [
+      {
+        name: "Mercury Invoice",
+        value: `\`${inv.invoiceNumber}\` (${amount} · ${mode}${due})`,
+        inline: false,
+      },
+    ];
+  }
+  if (inv.status === "already_tracked" && inv.invoiceNumber) {
+    return [
+      {
+        name: "Mercury Invoice",
+        value: `\`${inv.invoiceNumber}\` (already tracked)`,
+        inline: false,
+      },
+    ];
+  }
+  if (inv.status === "failed") {
+    const hint = bookingUid
+      ? `run \`daas sessions invoice ${bookingUid}\``
+      : "run `daas sessions sync`";
+    return [
+      {
+        name: "Mercury Invoice",
+        value: `Auto-invoice failed (${inv.error ?? "unknown error"}) — ${hint}`,
+        inline: false,
+      },
+    ];
+  }
+  return [];
+}
+
 /**
  * Format a Cal.com webhook event into a natural plain-English Discord notification,
  * including cancellation/rejection/reschedule reasons when present.
@@ -291,16 +355,8 @@ export function formatCalcomWebhookForDiscord(
     : `${person} ${verbPhrase} ${product} for ${duration}.`;
 
   const lines: string[] = [sentence];
-
-  if (data.triggerEvent === "BOOKING_CANCELLED" && data.cancellationReason) {
-    lines.push(`**Reason:** ${data.cancellationReason}`);
-  } else if (data.triggerEvent === "BOOKING_REJECTED" && data.rejectionReason) {
-    lines.push(`**Reason:** ${data.rejectionReason}`);
-  } else if (data.triggerEvent === "BOOKING_RESCHEDULED" && data.rescheduleReason) {
-    lines.push(`**Reason:** ${data.rescheduleReason}`);
-  } else if (data.cancellationReason) {
-    lines.push(`**Reason:** ${data.cancellationReason}`);
-  }
+  const reason = getEventReason(data);
+  if (reason) lines.push(`**Reason:** ${reason}`);
 
   const cancelledBy = data.cancelledByEmail ?? data.cancelledBy;
   if (data.triggerEvent === "BOOKING_CANCELLED" && cancelledBy) {
@@ -308,49 +364,16 @@ export function formatCalcomWebhookForDiscord(
   }
 
   const fields: NonNullable<DiscordEmbed["fields"]> = [];
-  if (data.attendeeEmail) {
-    fields.push({ name: "Email", value: data.attendeeEmail, inline: true });
-  }
-  if (data.uid) {
-    fields.push({ name: "Booking UID", value: `\`${data.uid}\``, inline: true });
-  }
-  if (opts.autoInvoice) {
-    const inv = opts.autoInvoice;
-    if (inv.status === "invoiced" && inv.invoiceNumber) {
-      const amount = inv.amountUsd !== undefined ? `$${inv.amountUsd.toFixed(2)}` : "";
-      const mode = inv.sendMode === "sent" ? "sent" : "draft (DontSend)";
-      const due = inv.dueDate ? ` · due ${inv.dueDate}` : "";
-      fields.push({
-        name: "Mercury Invoice",
-        value: `\`${inv.invoiceNumber}\` (${amount} · ${mode}${due})`,
-        inline: false,
-      });
-    } else if (inv.status === "already_tracked" && inv.invoiceNumber) {
-      fields.push({
-        name: "Mercury Invoice",
-        value: `\`${inv.invoiceNumber}\` (already tracked)`,
-        inline: false,
-      });
-    } else if (inv.status === "failed") {
-      const hint = data.uid
-        ? `run \`daas sessions invoice ${data.uid}\``
-        : "run `daas sessions sync`";
-      fields.push({
-        name: "Mercury Invoice",
-        value: `Auto-invoice failed (${inv.error ?? "unknown error"}) — ${hint}`,
-        inline: false,
-      });
-    }
-  }
+  if (data.attendeeEmail) fields.push({ name: "Email", value: data.attendeeEmail, inline: true });
+  if (data.uid) fields.push({ name: "Booking UID", value: `\`${data.uid}\``, inline: true });
+  if (opts.autoInvoice) fields.push(...(formatAutoInvoiceField(opts.autoInvoice, data.uid) ?? []));
 
   const embed: DiscordEmbed = {
     color,
     timestamp: data.createdAt,
     footer: { text: "daas-cli · Cal.com Webhook" },
   };
-  if (fields.length > 0) {
-    embed.fields = fields;
-  }
+  if (fields.length > 0) embed.fields = fields;
 
   return buildDiscordPayload({
     mentionUserId: opts.mentionUserId,
@@ -416,11 +439,129 @@ export interface CalcomWebhookServerOptions {
   onLog?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
+function writeJsonResponse(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function parseJsonObjectBody(rawBody: Buffer): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function runAutoInvoice(
+  normalized: CalcomWebhookData,
+  opts: CalcomWebhookServerOptions,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): Promise<AutoInvoiceResult | undefined> {
+  const shouldInvoice =
+    opts.onPaidSessionBooking &&
+    (normalized.triggerEvent === "BOOKING_REQUESTED" ||
+      normalized.triggerEvent === "BOOKING_CREATED");
+  if (!(shouldInvoice && opts.onPaidSessionBooking)) return undefined;
+
+  try {
+    const result = await opts.onPaidSessionBooking(normalized);
+    if (result?.status === "invoiced") {
+      log(
+        "info",
+        `Auto-invoiced ${normalized.uid ?? "no-uid"} -> ${result.invoiceNumber ?? "unknown"} (${result.sendMode ?? "draft"})`,
+      );
+    }
+    return result;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log("error", `Auto-invoice failed for ${normalized.uid ?? "no-uid"}: ${message}`);
+    // Do not leak raw internal error text into HTTP webhook responses (CodeQL js/stack-trace-exposure).
+    return { status: "failed", error: "Auto-invoice failed; check server logs." };
+  }
+}
+
 /**
  * Create a reusable Node HTTP request handler for Cal.com webhooks.
  * Verifies `X-Cal-Signature-256` (when `webhookSecret` is set) and posts
  * plain-English CST-formatted Discord messages with cancellation reasons.
  */
+function verifyCalcomRequestIfConfigured(
+  req: IncomingMessage,
+  res: ServerResponse,
+  rawBody: Buffer,
+  webhookSecret: string | undefined,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): boolean {
+  if (!webhookSecret) return true;
+  const headerVal = req.headers["x-cal-signature-256"];
+  const header = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  const check = verifyCalcomWebhookSignature(rawBody, header, webhookSecret);
+  if (!check.valid) {
+    log("warn", `Rejected Cal.com webhook: ${check.reason ?? "invalid signature"}`);
+    writeJsonResponse(res, 401, { error: check.reason ?? "Invalid signature" });
+    return false;
+  }
+  return true;
+}
+
+async function readVerifiedCalcomPayload(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: CalcomWebhookServerOptions,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): Promise<Record<string, unknown> | null> {
+  let rawBody: Buffer;
+  try {
+    rawBody = await readRequestBody(req, MAX_WEBHOOK_BODY_BYTES);
+  } catch {
+    writeJsonResponse(res, 413, { error: "Payload too large" });
+    return null;
+  }
+  if (!verifyCalcomRequestIfConfigured(req, res, rawBody, opts.webhookSecret, log)) return null;
+  const payload = parseJsonObjectBody(rawBody);
+  if (!payload) {
+    writeJsonResponse(res, 400, { error: "Invalid JSON body" });
+    return null;
+  }
+  return payload;
+}
+
+async function forwardCalcomPayloadToDiscord(
+  payload: Record<string, unknown>,
+  normalized: CalcomWebhookData,
+  autoInvoice: AutoInvoiceResult | undefined,
+  opts: CalcomWebhookServerOptions,
+  res: ServerResponse,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): Promise<void> {
+  try {
+    const discordPayload = formatCalcomWebhookForDiscord(payload, {
+      mentionUserId: opts.mentionUserId,
+      username: opts.username,
+      timeZone: opts.timeZone,
+      productMap: opts.productMap,
+      autoInvoice,
+    });
+    await sendDiscordWebhook(opts.discordWebhookUrl, discordPayload, {
+      fetchImpl: opts.fetchImpl,
+    });
+    log("info", `Forwarded ${normalized.triggerEvent} (${normalized.uid ?? "no-uid"}) to Discord`);
+    writeJsonResponse(res, 200, {
+      ok: true,
+      triggerEvent: normalized.triggerEvent,
+      ...(autoInvoice ? { autoInvoice } : {}),
+    });
+  } catch (err) {
+    log(
+      "error",
+      `Failed forwarding ${normalized.triggerEvent}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    writeJsonResponse(res, 502, { error: "Failed to forward webhook event" });
+  }
+}
+
 export function createCalcomWebhookHandler(
   opts: CalcomWebhookServerOptions,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
@@ -429,107 +570,21 @@ export function createCalcomWebhookHandler(
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const urlPath = (req.url ?? "/").split("?")[0];
-
     if (req.method === "GET" && urlPath === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "daas-calcom-webhook-bridge" }));
+      writeJsonResponse(res, 200, { ok: true, service: "daas-calcom-webhook-bridge" });
       return;
     }
-
     if (req.method !== "POST" || urlPath !== routePath) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Not found" }));
+      writeJsonResponse(res, 404, { error: "Not found" });
       return;
     }
 
-    let rawBody: Buffer;
-    try {
-      rawBody = await readRequestBody(req, MAX_WEBHOOK_BODY_BYTES);
-    } catch {
-      res.writeHead(413, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Payload too large" }));
-      return;
-    }
-
-    if (opts.webhookSecret) {
-      const headerVal = req.headers["x-cal-signature-256"];
-      const header = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-      const check = verifyCalcomWebhookSignature(rawBody, header, opts.webhookSecret);
-      if (!check.valid) {
-        log("warn", `Rejected Cal.com webhook: ${check.reason ?? "invalid signature"}`);
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: check.reason ?? "Invalid signature" }));
-        return;
-      }
-    }
-
-    let payload: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Expected JSON object");
-      }
-      payload = parsed as Record<string, unknown>;
-    } catch {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Invalid JSON body" }));
-      return;
-    }
+    const payload = await readVerifiedCalcomPayload(req, res, opts, log);
+    if (!payload) return;
 
     const normalized = normalizeCalcomWebhookPayload(payload);
-
-    let autoInvoice: AutoInvoiceResult | undefined;
-    if (
-      opts.onPaidSessionBooking &&
-      (normalized.triggerEvent === "BOOKING_REQUESTED" ||
-        normalized.triggerEvent === "BOOKING_CREATED")
-    ) {
-      try {
-        autoInvoice = await opts.onPaidSessionBooking(normalized);
-        if (autoInvoice?.status === "invoiced") {
-          log(
-            "info",
-            `Auto-invoiced ${normalized.uid ?? "no-uid"} -> ${autoInvoice.invoiceNumber ?? "unknown"} (${autoInvoice.sendMode ?? "draft"})`,
-          );
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        log("error", `Auto-invoice failed for ${normalized.uid ?? "no-uid"}: ${message}`);
-        autoInvoice = { status: "failed", error: message };
-      }
-    }
-
-    try {
-      const discordPayload = formatCalcomWebhookForDiscord(payload, {
-        mentionUserId: opts.mentionUserId,
-        username: opts.username,
-        timeZone: opts.timeZone,
-        productMap: opts.productMap,
-        autoInvoice,
-      });
-      await sendDiscordWebhook(opts.discordWebhookUrl, discordPayload, {
-        fetchImpl: opts.fetchImpl,
-      });
-      log(
-        "info",
-        `Forwarded ${normalized.triggerEvent} (${normalized.uid ?? "no-uid"}) to Discord`,
-      );
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          triggerEvent: normalized.triggerEvent,
-          ...(autoInvoice ? { autoInvoice } : {}),
-        }),
-      );
-    } catch (err) {
-      log(
-        "error",
-        `Failed forwarding ${normalized.triggerEvent}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      res.writeHead(502, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Failed to forward webhook event" }));
-    }
+    const autoInvoice = await runAutoInvoice(normalized, opts, log);
+    await forwardCalcomPayloadToDiscord(payload, normalized, autoInvoice, opts, res, log);
   };
 }
 

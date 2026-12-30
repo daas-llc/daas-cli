@@ -186,12 +186,13 @@ describe("core/notifications Mercury signature verification & bridge server", ()
       mentionUserId: SAMPLE_USER_ID,
       webhookSecret: secret,
       enabledEvents: ["transaction.created"],
-      fetchImpl: async (_url, init) => {
+      fetchImpl: (_url, init) => {
         forwarded.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return new Response(null, { status: 204 });
+        return Promise.resolve(new Response(null, { status: 204 }));
       },
-      onTransactionEvent: async () => {
+      onTransactionEvent: () => {
         callbackCount += 1;
+        return Promise.resolve();
       },
     });
 

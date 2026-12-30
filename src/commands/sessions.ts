@@ -43,6 +43,32 @@ function getContext(cmd: Command) {
   return { globals, config: resolved.config, calcom, mercury, statePath };
 }
 
+function printSyncSummary(summary: Awaited<ReturnType<typeof syncPaidSessions>>): void {
+  writeStdout(
+    `${summary.dryRun ? "[DRY-RUN] " : ""}Session Sync Summary (scanned ${summary.scannedBookings} unconfirmed booking(s)):`,
+  );
+  writeStdout(`  Invoiced:                ${summary.invoiced.length}`);
+  for (const inv of summary.invoiced) {
+    const newSuffix = inv.customerCreated ? " (new customer)" : "";
+    writeStdout(
+      `    • ${inv.bookingUid} -> ${inv.invoiceNumber} (${formatUsd(inv.amountUsd)}, due ${inv.dueDate}) [${inv.attendeeEmail}]${newSuffix}`,
+    );
+  }
+  writeStdout(`  Confirmed (paid):        ${summary.confirmed.length}`);
+  for (const c of summary.confirmed) {
+    writeStdout(`    • ${c.bookingUid} (${c.invoiceNumber}, paid ${formatUsd(c.paidAmountUsd)})`);
+  }
+  writeStdout(`  Still awaiting payment:  ${summary.stillPending.length}`);
+  writeStdout(`  Cancelled (unpaid):      ${summary.cancelledUnpaid.length}`);
+  writeStdout(`  Skipped (already tracked): ${summary.skippedAlreadyTracked.length}`);
+  if (summary.skippedInvalid.length > 0) {
+    writeStdout(`  Skipped (invalid):       ${summary.skippedInvalid.length}`);
+    for (const s of summary.skippedInvalid) {
+      writeStdout(`    ! ${s.bookingUid}: ${s.reason}`);
+    }
+  }
+}
+
 export function createSessionsCommand(): Command {
   const sessions = new Command("sessions")
     .description(
@@ -136,31 +162,7 @@ Examples:
           writeJson(summary);
           return;
         }
-
-        writeStdout(
-          `${summary.dryRun ? "[DRY-RUN] " : ""}Session Sync Summary (scanned ${summary.scannedBookings} unconfirmed booking(s)):`,
-        );
-        writeStdout(`  Invoiced:                ${summary.invoiced.length}`);
-        for (const inv of summary.invoiced) {
-          writeStdout(
-            `    • ${inv.bookingUid} -> ${inv.invoiceNumber} (${formatUsd(inv.amountUsd)}, due ${inv.dueDate}) [${inv.attendeeEmail}]${inv.customerCreated ? " (new customer)" : ""}`,
-          );
-        }
-        writeStdout(`  Confirmed (paid):        ${summary.confirmed.length}`);
-        for (const c of summary.confirmed) {
-          writeStdout(
-            `    • ${c.bookingUid} (${c.invoiceNumber}, paid ${formatUsd(c.paidAmountUsd)})`,
-          );
-        }
-        writeStdout(`  Still awaiting payment:  ${summary.stillPending.length}`);
-        writeStdout(`  Cancelled (unpaid):      ${summary.cancelledUnpaid.length}`);
-        writeStdout(`  Skipped (already tracked): ${summary.skippedAlreadyTracked.length}`);
-        if (summary.skippedInvalid.length > 0) {
-          writeStdout(`  Skipped (invalid):       ${summary.skippedInvalid.length}`);
-          for (const s of summary.skippedInvalid) {
-            writeStdout(`    ! ${s.bookingUid}: ${s.reason}`);
-          }
-        }
+        printSyncSummary(summary);
       },
     );
 
@@ -201,7 +203,7 @@ Examples:
           dryRun: globals.dryRun,
         });
 
-        if (!globals.dryRun && !result.alreadyTracked) {
+        if (!(globals.dryRun || result.alreadyTracked)) {
           saveSessionLedger(statePath, ledger);
         }
 
