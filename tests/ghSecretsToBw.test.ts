@@ -105,9 +105,9 @@ describe("core/ghSecretsToBw mocked workflows", () => {
         dryRun: true,
       },
       {
-        runner: async (bin, args) => {
+        runner: (bin, args) => {
           calls.push(`${bin} ${args.join(" ")}`);
-          return { status: 0, stdout: "", stderr: "" };
+          return Promise.resolve({ status: 0, stdout: "", stderr: "" });
         },
       },
     );
@@ -137,40 +137,29 @@ describe("core/ghSecretsToBw mocked workflows", () => {
       },
       {
         env: { BW_SESSION: "mock-session" },
-        confirm: async () => true,
-        runner: async (bin, args, opts) => {
-          if (bin === "bw" && args[0] === "status") {
-            return { status: 0, stdout: JSON.stringify({ status: "unlocked" }), stderr: "" };
-          }
-          if (bin === "bw" && args[0] === "sync") {
-            return { status: 0, stdout: "", stderr: "" };
-          }
-          if (bin === "bw" && args[0] === "list" && args[1] === "folders") {
-            return {
-              status: 0,
-              stdout: JSON.stringify([{ id: "folder-1", name: "GitHub Secrets" }]),
-              stderr: "",
-            };
-          }
-          if (bin === "bw" && args[0] === "list" && args[1] === "items") {
-            return {
-              status: 0,
-              stdout: JSON.stringify([
-                {
-                  id: "item-1",
-                  name: "daas-llc/daas-cli",
-                  type: 2,
-                  notes: JSON.stringify(payload),
-                },
-              ]),
-              stderr: "",
-            };
-          }
+        confirm: () => Promise.resolve(true),
+        runner: (bin, args, opts) => {
           if (bin === "gh") {
             setCalls.push({ args, input: opts?.input });
-            return { status: 0, stdout: "", stderr: "" };
+            return Promise.resolve({ status: 0, stdout: "", stderr: "" });
           }
-          return { status: 1, stdout: "", stderr: `Unexpected call: ${bin} ${args.join(" ")}` };
+          const bwResponses: Record<string, string> = {
+            status: JSON.stringify({ status: "unlocked" }),
+            sync: "",
+            "list:folders": JSON.stringify([{ id: "folder-1", name: "GitHub Secrets" }]),
+            "list:items": JSON.stringify([
+              { id: "item-1", name: "daas-llc/daas-cli", type: 2, notes: JSON.stringify(payload) },
+            ]),
+          };
+          const key = args[0] === "list" ? `list:${args[1]}` : (args[0] ?? "");
+          const stdout = bin === "bw" ? bwResponses[key] : undefined;
+          return stdout !== undefined
+            ? Promise.resolve({ status: 0, stdout, stderr: "" })
+            : Promise.resolve({
+                status: 1,
+                stdout: "",
+                stderr: `Unexpected call: ${bin} ${args.join(" ")}`,
+              });
         },
       },
     );

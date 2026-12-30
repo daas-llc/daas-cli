@@ -304,6 +304,32 @@ function normalizeInvoiceStatus(raw?: string): string {
   return (raw ?? "").trim().toLowerCase();
 }
 
+function collectInvoiceEventCandidates(
+  status: string,
+  displayStatus: string,
+  dueDate: string | undefined,
+  notified: Set<string>,
+  todayIso: string,
+): string[] {
+  const isSentState =
+    status === "open" || status === "unpaid" || status === "sent" || status === "processing";
+  const isPaidState = status === "paid" || displayStatus === "paid";
+  const isCancelledState = status === "cancelled" || status === "void";
+  const isOverdueState =
+    displayStatus === "overdue" ||
+    (isSentState &&
+      typeof dueDate === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(dueDate) &&
+      dueDate < todayIso);
+
+  const candidates: string[] = [];
+  if (isSentState && !notified.has("invoice.sent")) candidates.push("invoice.sent");
+  if (isPaidState && !notified.has("invoice.paid")) candidates.push("invoice.paid");
+  if (isCancelledState && !notified.has("invoice.cancelled")) candidates.push("invoice.cancelled");
+  if (isOverdueState && !notified.has("invoice.overdue")) candidates.push("invoice.overdue");
+  return candidates;
+}
+
 /**
  * Inspect Mercury invoices against the last saved snapshot and emit idempotent
  * lifecycle events (`invoice.sent`, `invoice.paid`, `invoice.cancelled`, `invoice.overdue`).
@@ -317,8 +343,7 @@ export function detectInvoiceEvents(
     now?: Date;
   } = {},
 ): DetectInvoiceEventsResult {
-  const now = opts.now ?? new Date();
-  const nowIso = now.toISOString();
+  const nowIso = (opts.now ?? new Date()).toISOString();
   const todayIso = nowIso.slice(0, 10);
   const enabled = new Set(opts.enabledEvents ?? ["invoice.sent", "invoice.paid"]);
   const nextInvoices: Record<string, MercuryNotificationInvoiceSnapshot> = { ...state.invoices };
@@ -327,39 +352,17 @@ export function detectInvoiceEvents(
   for (const invoice of invoices) {
     const status = normalizeInvoiceStatus(invoice.status);
     if (!status) continue;
-    const displayStatus = normalizeInvoiceStatus(getInvoiceDisplayStatus(invoice));
+    const rawDisplayStatus = getInvoiceDisplayStatus(invoice);
+    const displayStatus = normalizeInvoiceStatus(rawDisplayStatus);
     const amount = extractInvoiceAmount(invoice);
-    const prev = state.invoices[invoice.id];
-    const notified = new Set(prev?.notifiedEvents ?? []);
-
-    const isSentState =
-      status === "open" || status === "unpaid" || status === "sent" || status === "processing";
-    const isPaidState = status === "paid" || displayStatus === "paid";
-    const isCancelledState = status === "cancelled" || status === "void";
-    const isOverdueState =
-      displayStatus === "overdue" ||
-      (isSentState &&
-        typeof invoice.dueDate === "string" &&
-        /^\d{4}-\d{2}-\d{2}$/.test(invoice.dueDate) &&
-        invoice.dueDate < todayIso);
-
-    const candidates: string[] = [];
-    if (isSentState || isPaidState) {
-      // Only emit invoice.sent if we haven't already recorded it as sent.
-      // When seeding, mark it silently so future runs don't spam historical invoices.
-      if (!notified.has("invoice.sent") && isSentState) {
-        candidates.push("invoice.sent");
-      }
-    }
-    if (isPaidState && !notified.has("invoice.paid")) {
-      candidates.push("invoice.paid");
-    }
-    if (isCancelledState && !notified.has("invoice.cancelled")) {
-      candidates.push("invoice.cancelled");
-    }
-    if (isOverdueState && !notified.has("invoice.overdue")) {
-      candidates.push("invoice.overdue");
-    }
+    const notified = new Set(state.invoices[invoice.id]?.notifiedEvents ?? []);
+    const candidates = collectInvoiceEventCandidates(
+      status,
+      displayStatus,
+      invoice.dueDate,
+      notified,
+      todayIso,
+    );
 
     for (const eventType of candidates) {
       if (opts.seedOnly) {
@@ -376,7 +379,7 @@ export function detectInvoiceEvents(
           invoiceId: invoice.id,
           invoiceNumber: invoice.invoiceNumber,
           status: invoice.status,
-          displayStatus: getInvoiceDisplayStatus(invoice),
+          displayStatus: rawDisplayStatus,
           amount,
           dueDate: invoice.dueDate,
           customerId: invoice.customerId,
@@ -398,13 +401,7 @@ export function detectInvoiceEvents(
     };
   }
 
-  return {
-    events,
-    nextState: {
-      ...state,
-      invoices: nextInvoices,
-    },
-  };
+  return { events, nextState: { ...state, invoices: nextInvoices } };
 }
 
 /**
@@ -451,7 +448,9 @@ export function parseMercurySignatureHeader(header: string): {
     if (key === "t") timestamp = val;
     if (key === "v1") signature = val;
   }
-  if (!timestamp || !signature || !/^\d+$/.test(timestamp) || !/^[a-fA-F0-9]+$/.test(signature)) {
+  const validTimestamp = /^\d+$/.test(timestamp);
+  const validSignature = /^[a-fA-F0-9]+$/.test(signature);
+  if (!(timestamp && signature && validTimestamp && validSignature)) {
     return null;
   }
   return { timestamp, signature };
@@ -557,11 +556,124 @@ export interface MercuryWebhookServerOptions {
   onLog?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
+function writeMercuryJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function parseMercuryJsonBody(rawBody: Buffer): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Create a reusable Node HTTP request handler for Mercury webhooks.
  * Verifies `Mercury-Signature` (when `webhookSecret` is set), dispatches through
  * the extensible `NotificationRegistry`, and forwards formatted embeds to Discord.
  */
+function verifyMercuryRequestIfConfigured(
+  req: IncomingMessage,
+  res: ServerResponse,
+  rawBody: Buffer,
+  webhookSecret: string | undefined,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): boolean {
+  if (!webhookSecret) return true;
+  const headerVal = req.headers["mercury-signature"];
+  const header = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  const check = verifyMercuryWebhookSignature(rawBody, header, webhookSecret);
+  if (!check.valid) {
+    log("warn", `Rejected Mercury webhook: ${check.reason ?? "invalid signature"}`);
+    writeMercuryJson(res, 401, { error: check.reason ?? "Invalid signature" });
+    return false;
+  }
+  return true;
+}
+
+async function readVerifiedMercuryPayload(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: MercuryWebhookServerOptions,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): Promise<Record<string, unknown> | null> {
+  let rawBody: Buffer;
+  try {
+    rawBody = await readRequestBody(req, MAX_WEBHOOK_BODY_BYTES);
+  } catch {
+    writeMercuryJson(res, 413, { error: "Payload too large" });
+    return null;
+  }
+  if (!verifyMercuryRequestIfConfigured(req, res, rawBody, opts.webhookSecret, log)) return null;
+  const payload = parseMercuryJsonBody(rawBody);
+  if (!payload) {
+    writeMercuryJson(res, 400, { error: "Invalid JSON body" });
+    return null;
+  }
+  return payload;
+}
+
+function buildMercuryNotificationEvent(payload: Record<string, unknown>): {
+  eventId: string;
+  event: NotificationEvent;
+} {
+  const eventType = resolveMercuryWebhookEventType(payload);
+  const eventId = typeof payload.id === "string" && payload.id ? payload.id : `${Date.now()}`;
+  const occurredAt =
+    typeof payload.occurredAt === "string" && payload.occurredAt
+      ? payload.occurredAt
+      : new Date().toISOString();
+  return {
+    eventId,
+    event: {
+      type: eventType,
+      idempotencyKey: `${eventType}:${eventId}`,
+      occurredAt,
+      source: "mercury-webhook",
+      data: payload,
+    },
+  };
+}
+
+async function forwardMercuryEventToDiscord(
+  eventId: string,
+  event: NotificationEvent,
+  enabled: Set<string> | undefined,
+  registry: NotificationRegistry,
+  opts: MercuryWebhookServerOptions,
+  res: ServerResponse,
+  log: (level: "info" | "warn" | "error", message: string) => void,
+): Promise<void> {
+  try {
+    if (!enabled || enabled.has(event.type) || enabled.has("*")) {
+      const discordPayload = registry.formatForDiscord(event, {
+        mentionUserId: opts.mentionUserId,
+      });
+      await sendDiscordWebhook(opts.discordWebhookUrl, discordPayload, {
+        fetchImpl: opts.fetchImpl,
+      });
+      log("info", `Forwarded ${event.type} (${eventId}) to Discord`);
+    } else {
+      log("info", `Ignored ${event.type} (not in enabledEvents)`);
+    }
+    const isTx = event.type === "transaction.created" || event.type === "transaction.updated";
+    if (opts.onTransactionEvent && isTx) {
+      await opts.onTransactionEvent(event);
+    }
+    writeMercuryJson(res, 200, { ok: true, eventType: event.type });
+  } catch (err) {
+    log(
+      "error",
+      `Failed processing ${event.type}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    writeMercuryJson(res, 502, { error: "Failed to forward webhook event" });
+  }
+}
+
 export function createMercuryWebhookHandler(
   opts: MercuryWebhookServerOptions,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
@@ -573,98 +685,19 @@ export function createMercuryWebhookHandler(
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const urlPath = (req.url ?? "/").split("?")[0];
-
     if (req.method === "GET" && urlPath === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "daas-mercury-webhook-bridge" }));
+      writeMercuryJson(res, 200, { ok: true, service: "daas-mercury-webhook-bridge" });
       return;
     }
-
     if (req.method !== "POST" || urlPath !== routePath) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Not found" }));
+      writeMercuryJson(res, 404, { error: "Not found" });
       return;
     }
 
-    let rawBody: Buffer;
-    try {
-      rawBody = await readRequestBody(req, MAX_WEBHOOK_BODY_BYTES);
-    } catch {
-      res.writeHead(413, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Payload too large" }));
-      return;
-    }
-
-    if (opts.webhookSecret) {
-      const headerVal = req.headers["mercury-signature"];
-      const header = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-      const check = verifyMercuryWebhookSignature(rawBody, header, opts.webhookSecret);
-      if (!check.valid) {
-        log("warn", `Rejected Mercury webhook: ${check.reason ?? "invalid signature"}`);
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: check.reason ?? "Invalid signature" }));
-        return;
-      }
-    }
-
-    let payload: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Expected JSON object");
-      }
-      payload = parsed as Record<string, unknown>;
-    } catch {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Invalid JSON body" }));
-      return;
-    }
-
-    const eventType = resolveMercuryWebhookEventType(payload);
-    const eventId = typeof payload.id === "string" && payload.id ? payload.id : `${Date.now()}`;
-    const occurredAt =
-      typeof payload.occurredAt === "string" && payload.occurredAt
-        ? payload.occurredAt
-        : new Date().toISOString();
-
-    const event: NotificationEvent = {
-      type: eventType,
-      idempotencyKey: `${eventType}:${eventId}`,
-      occurredAt,
-      source: "mercury-webhook",
-      data: payload,
-    };
-
-    try {
-      if (!enabled || enabled.has(eventType) || enabled.has("*")) {
-        const discordPayload = registry.formatForDiscord(event, {
-          mentionUserId: opts.mentionUserId,
-        });
-        await sendDiscordWebhook(opts.discordWebhookUrl, discordPayload, {
-          fetchImpl: opts.fetchImpl,
-        });
-        log("info", `Forwarded ${eventType} (${eventId}) to Discord`);
-      } else {
-        log("info", `Ignored ${eventType} (not in enabledEvents)`);
-      }
-
-      if (
-        opts.onTransactionEvent &&
-        (eventType === "transaction.created" || eventType === "transaction.updated")
-      ) {
-        await opts.onTransactionEvent(event);
-      }
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, eventType }));
-    } catch (err) {
-      log(
-        "error",
-        `Failed processing ${eventType}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      res.writeHead(502, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Failed to forward webhook event" }));
-    }
+    const payload = await readVerifiedMercuryPayload(req, res, opts, log);
+    if (!payload) return;
+    const { eventId, event } = buildMercuryNotificationEvent(payload);
+    await forwardMercuryEventToDiscord(eventId, event, enabled, registry, opts, res, log);
   };
 }
 

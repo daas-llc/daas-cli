@@ -70,6 +70,120 @@ function validateTimezone(raw: string): string {
   }
 }
 
+function requireCalcomDiscordTarget(
+  webhookUrl: string | undefined,
+  mentionUserId: string | undefined,
+  guildId: string | undefined,
+  channelId: string | undefined,
+  configWebhookUrl: string | undefined,
+  configMentionUserId: string | undefined,
+): { channelUrl: string; webhookUrl: string; mentionUserId?: string } {
+  const channelUrl = buildDiscordChannelUrl(guildId, channelId);
+  const rawWebhookUrl = webhookUrl ?? configWebhookUrl;
+  if (!rawWebhookUrl) {
+    throw new ValidationError(
+      "Missing Discord webhook URL for Cal.com notifications.",
+      `Create a webhook in ${channelUrl} (Channel Settings -> Integrations -> Webhooks -> New Webhook) and pass --webhook-url or set DAAS_CALCOM_DISCORD_WEBHOOK_URL.`,
+    );
+  }
+  const rawUserId = mentionUserId ?? configMentionUserId;
+  return {
+    channelUrl,
+    webhookUrl: validateDiscordWebhookUrl(rawWebhookUrl),
+    mentionUserId: rawUserId ? validateDiscordUserId(rawUserId) : undefined,
+  };
+}
+
+function toSyntheticBooking(data: CalcomWebhookData): CalcomBooking {
+  const email = data.attendeeEmail as string;
+  return {
+    uid: data.uid as string,
+    title: data.title,
+    startTime: data.startTime,
+    endTime: data.endTime,
+    duration: data.length,
+    eventType: { slug: data.eventTypeSlug ?? data.type, lengthInMinutes: data.length },
+    attendees: [{ name: data.attendeeName ?? email.split("@")[0], email }],
+  };
+}
+
+function buildAutoInvoiceHandler(opts: {
+  mercuryBinary?: string;
+  statePath?: string;
+  destinationAccountId?: string;
+  price?: string;
+  sendNow: boolean;
+  dryRun: boolean;
+  sessionConfig: ReturnType<typeof loadConfig>["config"]["sessions"];
+}): (data: CalcomWebhookData) => Promise<AutoInvoiceResult | undefined> {
+  const mercury = new MercuryClient({ binary: opts.mercuryBinary });
+  const statePath = resolveStatePath(opts.statePath);
+  const overridePrice = opts.price !== undefined ? Number(opts.price) : opts.sessionConfig.priceUsd;
+  if (!Number.isFinite(overridePrice) || overridePrice <= 0) {
+    throw new ValidationError(`Invalid --price '${opts.price}'. Expected a positive number.`);
+  }
+  const sessionConfig = { ...opts.sessionConfig, priceUsd: overridePrice };
+
+  return async (data: CalcomWebhookData): Promise<AutoInvoiceResult | undefined> => {
+    if (!(data.uid && data.attendeeEmail)) return { status: "skipped" };
+    const syntheticBooking = toSyntheticBooking(data);
+    if (
+      !bookingMatchesSessionFilter(syntheticBooking, {
+        eventTypeId: sessionConfig.eventTypeId,
+        eventTypeSlug: sessionConfig.eventTypeSlug,
+        durationMinutes: sessionConfig.durationMinutes,
+      })
+    ) {
+      return { status: "skipped" };
+    }
+    const ledger = loadSessionLedger(statePath);
+    const result = await invoiceBooking(syntheticBooking, ledger, {
+      mercury,
+      sessionConfig,
+      destinationAccountId: opts.destinationAccountId,
+      sendNow: opts.sendNow,
+      dryRun: opts.dryRun,
+    });
+    if (!(opts.dryRun || result.alreadyTracked)) {
+      saveSessionLedger(statePath, ledger);
+    }
+    return {
+      status: result.alreadyTracked ? "already_tracked" : "invoiced",
+      invoiceNumber: result.entry.invoiceNumber,
+      amountUsd: result.entry.amountUsd,
+      dueDate: result.entry.dueDate,
+      ...(result.alreadyTracked ? {} : { sendMode: opts.sendNow ? "sent" : "draft" }),
+    };
+  };
+}
+
+function reportSetupWebhookResult(
+  globals: ReturnType<typeof getGlobalOptions>,
+  result: { id?: string | number },
+  updated: boolean,
+  channelUrl: string,
+  mentionUserId: string | undefined,
+  triggers: string[],
+  testPing: boolean,
+): void {
+  const safe = redactValue({
+    webhook: result,
+    channelUrl,
+    mentionUserId: mentionUserId ?? null,
+    triggers,
+    testPingSent: testPing,
+  });
+  if (globals.json) {
+    writeJson(safe);
+    return;
+  }
+  const verb = updated ? "Updated" : "Created";
+  writeStdout(`${verb} Cal.com -> Discord webhook #${result.id} for ${channelUrl}`);
+  if (mentionUserId) writeStdout(`  Tagging user: <@${mentionUserId}>`);
+  writeStdout(`  Triggers: ${triggers.join(", ")}`);
+  if (testPing) writeStdout("  Sent test ping to Discord.");
+}
+
 export function createCalcomCommand(): Command {
   const calcom = new Command("calcom")
     .description("Cal.com value-add integrations (use `calcom` directly for standard CRUD)")
@@ -120,22 +234,14 @@ Tip: For standard event types, bookings, or webhook CRUD, run the official \`cal
         const globals = getGlobalOptions(cmd);
         const { config } = loadConfig({ customConfigPath: globals.config });
         const client = new CalcomClient({ binary: config.calcom.binary });
-
-        const channelUrl = buildDiscordChannelUrl(
+        const { channelUrl, webhookUrl, mentionUserId } = requireCalcomDiscordTarget(
+          opts.webhookUrl,
+          opts.mentionUserId,
           config.discord.guildId,
           config.discord.calcomChannelId,
+          config.discord.calcomWebhookUrl,
+          config.discord.mentionUserId,
         );
-        const rawWebhookUrl = opts.webhookUrl ?? config.discord.calcomWebhookUrl;
-        if (!rawWebhookUrl) {
-          throw new ValidationError(
-            "Missing Discord webhook URL for Cal.com notifications.",
-            `Create a webhook in ${channelUrl} (Channel Settings -> Integrations -> Webhooks -> New Webhook) and pass --webhook-url or set DAAS_CALCOM_DISCORD_WEBHOOK_URL.`,
-          );
-        }
-
-        const webhookUrl = validateDiscordWebhookUrl(rawWebhookUrl);
-        const rawUserId = opts.mentionUserId ?? config.discord.mentionUserId;
-        const mentionUserId = rawUserId ? validateDiscordUserId(rawUserId) : undefined;
         const triggers = parseTriggers(opts.triggers);
         const payloadTemplate = buildCalcomDiscordPayloadTemplate({
           mentionUserId,
@@ -154,11 +260,8 @@ Tip: For standard event types, bookings, or webhook CRUD, run the official \`cal
             triggers,
             payloadTemplate: JSON.parse(payloadTemplate),
           };
-          if (globals.json) {
-            writeJson(preview);
-            return;
-          }
-          logger.info(preview, "[DRY-RUN] Would configure Cal.com -> Discord webhook");
+          if (globals.json) writeJson(preview);
+          else logger.info(preview, "[DRY-RUN] Would configure Cal.com -> Discord webhook");
           return;
         }
 
@@ -181,23 +284,15 @@ Tip: For standard event types, bookings, or webhook CRUD, run the official \`cal
           );
         }
 
-        const safe = redactValue({
-          webhook: result,
+        reportSetupWebhookResult(
+          globals,
+          result,
+          updated,
           channelUrl,
-          mentionUserId: mentionUserId ?? null,
+          mentionUserId,
           triggers,
-          testPingSent: opts.testPing,
-        });
-        if (globals.json) {
-          writeJson(safe);
-          return;
-        }
-        writeStdout(
-          `${updated ? "Updated" : "Created"} Cal.com -> Discord webhook #${result.id} for ${channelUrl}`,
+          opts.testPing,
         );
-        if (mentionUserId) writeStdout(`  Tagging user: <@${mentionUserId}>`);
-        writeStdout(`  Triggers: ${triggers.join(", ")}`);
-        if (opts.testPing) writeStdout("  Sent test ping to Discord.");
       },
     );
 
@@ -255,21 +350,18 @@ Tip: For standard event types, bookings, or webhook CRUD, run the official \`cal
       ) => {
         const globals = getGlobalOptions(cmd);
         const { config } = loadConfig({ customConfigPath: globals.config });
-        const channelUrl = buildDiscordChannelUrl(
+        const {
+          channelUrl,
+          webhookUrl: discordWebhookUrl,
+          mentionUserId,
+        } = requireCalcomDiscordTarget(
+          opts.webhookUrl,
+          opts.mentionUserId,
           config.discord.guildId,
           config.discord.calcomChannelId,
+          config.discord.calcomWebhookUrl,
+          config.discord.mentionUserId,
         );
-        const rawWebhookUrl = opts.webhookUrl ?? config.discord.calcomWebhookUrl;
-        if (!rawWebhookUrl) {
-          throw new ValidationError(
-            "Missing Discord webhook URL for Cal.com notifications.",
-            `Create a webhook in ${channelUrl} (Channel Settings -> Integrations -> Webhooks -> New Webhook) and pass --webhook-url or set DAAS_CALCOM_DISCORD_WEBHOOK_URL.`,
-          );
-        }
-
-        const discordWebhookUrl = validateDiscordWebhookUrl(rawWebhookUrl);
-        const rawUserId = opts.mentionUserId ?? config.discord.mentionUserId;
-        const mentionUserId = rawUserId ? validateDiscordUserId(rawUserId) : undefined;
         const port = parsePositiveInt(opts.port, "--port");
         const secret = opts.secret ?? config.calcom.webhookSecret;
         const timeZone = validateTimezone(opts.timezone ?? config.calcom.timezone);
@@ -280,85 +372,18 @@ Tip: For standard event types, bookings, or webhook CRUD, run the official \`cal
           );
         }
 
-        let onPaidSessionBooking:
-          | ((data: CalcomWebhookData) => Promise<AutoInvoiceResult | undefined>)
-          | undefined;
-
-        if (opts.autoInvoice) {
-          const mercury = new MercuryClient({ binary: config.mercury.binary });
-          const statePath = resolveStatePath(config.sessions.statePath);
-          const destinationAccountId =
-            opts.destinationAccountId ?? config.mercury.destinationAccountId;
-          const overridePrice =
-            opts.price !== undefined ? Number(opts.price) : config.sessions.priceUsd;
-          if (!Number.isFinite(overridePrice) || overridePrice <= 0) {
-            throw new ValidationError(
-              `Invalid --price '${opts.price}'. Expected a positive number.`,
-            );
-          }
-          const sessionConfig = { ...config.sessions, priceUsd: overridePrice };
-
-          onPaidSessionBooking = async (
-            data: CalcomWebhookData,
-          ): Promise<AutoInvoiceResult | undefined> => {
-            if (!data.uid || !data.attendeeEmail) {
-              return { status: "skipped" };
-            }
-            const syntheticBooking: CalcomBooking = {
-              uid: data.uid,
-              title: data.title,
-              startTime: data.startTime,
-              endTime: data.endTime,
-              duration: data.length,
-              eventType: {
-                slug: data.eventTypeSlug ?? data.type,
-                lengthInMinutes: data.length,
-              },
-              attendees: [
-                {
-                  name: data.attendeeName ?? data.attendeeEmail.split("@")[0],
-                  email: data.attendeeEmail,
-                },
-              ],
-            };
-
-            const matches = bookingMatchesSessionFilter(syntheticBooking, {
-              eventTypeId: sessionConfig.eventTypeId,
-              eventTypeSlug: sessionConfig.eventTypeSlug,
-              durationMinutes: sessionConfig.durationMinutes,
-            });
-            if (!matches) {
-              return { status: "skipped" };
-            }
-
-            const ledger = loadSessionLedger(statePath);
-            const result = await invoiceBooking(syntheticBooking, ledger, {
-              mercury,
-              sessionConfig,
-              destinationAccountId,
+        const onPaidSessionBooking = opts.autoInvoice
+          ? buildAutoInvoiceHandler({
+              mercuryBinary: config.mercury.binary,
+              statePath: config.sessions.statePath,
+              destinationAccountId:
+                opts.destinationAccountId ?? config.mercury.destinationAccountId,
+              price: opts.price,
               sendNow: opts.sendNow,
               dryRun: globals.dryRun,
-            });
-            if (!globals.dryRun && !result.alreadyTracked) {
-              saveSessionLedger(statePath, ledger);
-            }
-            if (result.alreadyTracked) {
-              return {
-                status: "already_tracked",
-                invoiceNumber: result.entry.invoiceNumber,
-                amountUsd: result.entry.amountUsd,
-                dueDate: result.entry.dueDate,
-              };
-            }
-            return {
-              status: "invoiced",
-              invoiceNumber: result.entry.invoiceNumber,
-              amountUsd: result.entry.amountUsd,
-              dueDate: result.entry.dueDate,
-              sendMode: opts.sendNow ? "sent" : "draft",
-            };
-          };
-        }
+              sessionConfig: config.sessions,
+            })
+          : undefined;
 
         const server = createCalcomWebhookServer({
           discordWebhookUrl,

@@ -56,6 +56,30 @@ describe("core/sessions helpers", () => {
   });
 });
 
+function mockMercuryResponse(key: string, paidAmount: number): string | undefined {
+  const responses: Record<string, string> = {
+    "customers:list": "No results.",
+    "customers:create": JSON.stringify({
+      id: "cust-alice",
+      name: "Alice Client",
+      email: "alice@acme.test",
+    }),
+    "invoices:create": JSON.stringify({
+      id: "inv-001",
+      invoiceNumber: "DAAS-SESS-20270201-BK60MIN1",
+      status: "Unpaid",
+    }),
+    "invoices:get": JSON.stringify({
+      id: "inv-001",
+      status: paidAmount >= 250 ? "Paid" : "Unpaid",
+    }),
+    "invoices:retrieve-payments":
+      paidAmount > 0 ? JSON.stringify([{ amount: paidAmount }]) : "No results.",
+    "invoices:cancel": JSON.stringify({ id: "inv-001", status: "Cancelled" }),
+  };
+  return responses[key];
+}
+
 describe("core/sessions end-to-end workflow (mocked CLIs)", () => {
   it("invoices new 60m bookings idempotently, confirms when paid, and writes 0600 ledger", async () => {
     const dir = mkdtempSync(join(tmpdir(), "daas-sess-"));
@@ -65,10 +89,10 @@ describe("core/sessions end-to-end workflow (mocked CLIs)", () => {
 
     const calcom = new CalcomClient({
       binary: "calcom",
-      runner: async (_bin, args) => {
+      runner: (_bin, args) => {
         calls.push(`calcom ${args.join(" ")}`);
         if (args[0] === "bookings" && args[1] === "list") {
-          return {
+          return Promise.resolve({
             status: 0,
             stderr: "",
             stdout: JSON.stringify([
@@ -91,84 +115,45 @@ describe("core/sessions end-to-end workflow (mocked CLIs)", () => {
                 attendees: [{ name: "Bob Intro", email: "bob@acme.test" }],
               },
             ]),
-          };
+          });
         }
         if (args[0] === "bookings" && args[1] === "confirm") {
-          return {
+          return Promise.resolve({
             status: 0,
             stderr: "",
             stdout: JSON.stringify({ uid: args[2], status: "ACCEPTED" }),
-          };
+          });
         }
         if (args[0] === "bookings" && args[1] === "decline") {
-          return {
+          return Promise.resolve({
             status: 0,
             stderr: "",
             stdout: JSON.stringify({ uid: args[2], status: "REJECTED" }),
-          };
+          });
         }
-        return { status: 1, stderr: "unexpected calcom call", stdout: "" };
+        return Promise.resolve({ status: 1, stderr: "unexpected calcom call", stdout: "" });
       },
     });
 
     const mercury = new MercuryClient({
       binary: "mercury",
-      runner: async (_bin, args) => {
+      runner: (_bin, args) => {
         calls.push(`mercury ${args.join(" ")}`);
         const clean = args[0] === "--format" ? args.slice(2) : args;
-        if (clean[0] === "customers" && clean[1] === "list") {
-          return { status: 0, stderr: "", stdout: "No results." };
-        }
-        if (clean[0] === "customers" && clean[1] === "create") {
-          return {
-            status: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              id: "cust-alice",
-              name: "Alice Client",
-              email: "alice@acme.test",
-            }),
-          };
-        }
-        if (clean[0] === "invoices" && clean[1] === "create") {
+        const key = `${clean[0]}:${clean[1]}`;
+        if (key === "invoices:create") {
           assert.ok(clean.includes("DontSend"));
           assert.ok(!clean.includes("--ach-debit-enabled"));
           assert.ok(!clean.includes("--credit-card-enabled"));
-          return {
-            status: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              id: "inv-001",
-              invoiceNumber: "DAAS-SESS-20270201-BK60MIN1",
-              status: "Unpaid",
-            }),
-          };
         }
-        if (clean[0] === "invoices" && clean[1] === "get") {
-          return {
-            status: 0,
-            stderr: "",
-            stdout: JSON.stringify({
-              id: "inv-001",
-              status: paidAmount >= 250 ? "Paid" : "Unpaid",
-            }),
-          };
-        }
-        if (clean[0] === "invoices" && clean[1] === "retrieve-payments") {
-          return {
-            status: 0,
-            stderr: "",
-            stdout: paidAmount > 0 ? JSON.stringify([{ amount: paidAmount }]) : "No results.",
-          };
-        }
-        if (clean[0] === "invoices" && clean[1] === "cancel") {
-          return {
-            status: 0,
-            stderr: "",
-            stdout: JSON.stringify({ id: "inv-001", status: "Cancelled" }),
-          };
-        }
-        return { status: 1, stderr: `unexpected mercury call: ${clean.join(" ")}`, stdout: "" };
+        const stdout = mockMercuryResponse(key, paidAmount);
+        return stdout !== undefined
+          ? Promise.resolve({ status: 0, stderr: "", stdout })
+          : Promise.resolve({
+              status: 1,
+              stderr: `unexpected mercury call: ${clean.join(" ")}`,
+              stdout: "",
+            });
       },
     });
 

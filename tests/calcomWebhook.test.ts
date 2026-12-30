@@ -185,10 +185,10 @@ describe("core/calcomWebhook formatting and event label mapping", () => {
       mentionUserId: SAMPLE_USER_ID,
       webhookSecret: secret,
       timeZone: "America/Chicago",
-      fetchImpl: async (_url, init) => {
+      fetchImpl: (_url, init) => {
         const parsed = JSON.parse(String(init?.body ?? "{}")) as { content?: string };
         forwardedContent = parsed.content ?? "";
-        return new Response(null, { status: 204 });
+        return Promise.resolve(new Response(null, { status: 204 }));
       },
     });
 
@@ -234,21 +234,22 @@ describe("core/calcomWebhook formatting and event label mapping", () => {
 
   it("triggers onPaidSessionBooking for BOOKING_REQUESTED and includes draft invoice in Discord embed", async () => {
     let sentPayload: { embeds?: Array<{ fields?: Array<{ name: string; value: string }> }> } = {};
-    const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const mockFetch = ((_url: string | URL | Request, init?: RequestInit) => {
       sentPayload = JSON.parse(String(init?.body ?? "{}"));
-      return new Response(null, { status: 204 });
+      return Promise.resolve(new Response(null, { status: 204 }));
     }) as typeof fetch;
 
     const handler = createCalcomWebhookHandler({
       discordWebhookUrl: SAMPLE_WEBHOOK_URL,
       fetchImpl: mockFetch,
-      onPaidSessionBooking: async (data) => ({
-        status: "invoiced",
-        invoiceNumber: `DAAS-SESS-20261228-${(data.uid ?? "").toUpperCase()}`,
-        amountUsd: 250,
-        dueDate: "2026-12-30",
-        sendMode: "draft",
-      }),
+      onPaidSessionBooking: (data) =>
+        Promise.resolve({
+          status: "invoiced",
+          invoiceNumber: `DAAS-SESS-20261228-${(data.uid ?? "").toUpperCase()}`,
+          amountUsd: 250,
+          dueDate: "2026-12-30",
+          sendMode: "draft",
+        }),
     });
 
     const rawBody = JSON.stringify({
@@ -284,17 +285,15 @@ describe("core/calcomWebhook formatting and event label mapping", () => {
 
   it("still delivers Discord notification with fallback hint when auto-invoice throws", async () => {
     let sentPayload: { embeds?: Array<{ fields?: Array<{ name: string; value: string }> }> } = {};
-    const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const mockFetch = ((_url: string | URL | Request, init?: RequestInit) => {
       sentPayload = JSON.parse(String(init?.body ?? "{}"));
-      return new Response(null, { status: 204 });
+      return Promise.resolve(new Response(null, { status: 204 }));
     }) as typeof fetch;
 
     const handler = createCalcomWebhookHandler({
       discordWebhookUrl: SAMPLE_WEBHOOK_URL,
       fetchImpl: mockFetch,
-      onPaidSessionBooking: async () => {
-        throw new Error("Mercury CLI not authenticated");
-      },
+      onPaidSessionBooking: () => Promise.reject(new Error("Mercury CLI not authenticated")),
     });
 
     const res = await invokeHandler(handler, {
@@ -313,7 +312,8 @@ describe("core/calcomWebhook formatting and event label mapping", () => {
     const fields = sentPayload.embeds?.[0]?.fields ?? [];
     const invoiceField = fields.find((f) => f.name === "Mercury Invoice");
     assert.ok(invoiceField);
-    assert.ok(invoiceField.value.includes("Auto-invoice failed"));
+    assert.ok(invoiceField.value.includes("Auto-invoice failed; check server logs."));
+    assert.ok(!invoiceField.value.includes("Mercury CLI not authenticated"));
     assert.ok(invoiceField.value.includes("daas sessions invoice bkfail1"));
   });
 });

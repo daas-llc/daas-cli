@@ -576,6 +576,94 @@ export interface BackupResult {
   action?: "created" | "updated" | "skipped";
 }
 
+async function promptDiscoveredSecrets(
+  discovery: RepoDiscovery,
+  deps: ResolvedDeps,
+): Promise<{
+  repoSecretValues: Record<string, string>;
+  envSecretValues: Record<string, Record<string, string>>;
+}> {
+  const repoSecretValues: Record<string, string> = {};
+  for (const item of discovery.repository_secrets) {
+    const val = await deps.promptSecret(`  ${item.name} (leave blank to skip): `);
+    if (val) repoSecretValues[item.name] = val;
+  }
+  const envSecretValues: Record<string, Record<string, string>> = {};
+  for (const [envName, items] of Object.entries(discovery.environment_secrets)) {
+    const map: Record<string, string> = {};
+    for (const item of items) {
+      const val = await deps.promptSecret(`  ${envName}/${item.name} (leave blank to skip): `);
+      if (val) map[item.name] = val;
+    }
+    if (Object.keys(map).length > 0) envSecretValues[envName] = map;
+  }
+  return { repoSecretValues, envSecretValues };
+}
+
+async function applyRestoredEntries(
+  repo: string,
+  payload: ReturnType<typeof buildBackupPayload>,
+  includeVars: boolean,
+  deps: ResolvedDeps,
+): Promise<void> {
+  for (const [name, value] of Object.entries(payload.repository_secrets ?? {})) {
+    await deps.exec("gh", ["secret", "set", name, "--repo", repo], { input: value });
+    logger.info(`Restored repo secret '${name}'`);
+  }
+  for (const [envName, secrets] of Object.entries(payload.environment_secrets ?? {})) {
+    for (const [name, value] of Object.entries(secrets)) {
+      await deps.exec("gh", ["secret", "set", name, "--repo", repo, "--env", envName], {
+        input: value,
+      });
+      logger.info(`Restored ${envName} secret '${name}'`);
+    }
+  }
+  if (!includeVars) return;
+  for (const [name, value] of Object.entries(payload.repository_variables ?? {})) {
+    await deps.exec("gh", ["variable", "set", name, "--repo", repo, "--body", String(value)]);
+    logger.info(`Restored repo variable '${name}'`);
+  }
+  for (const [envName, vars] of Object.entries(payload.environment_variables ?? {})) {
+    for (const [name, value] of Object.entries(vars)) {
+      await deps.exec("gh", [
+        "variable",
+        "set",
+        name,
+        "--repo",
+        repo,
+        "--env",
+        envName,
+        "--body",
+        String(value),
+      ]);
+      logger.info(`Restored ${envName} variable '${name}'`);
+    }
+  }
+}
+
+async function readPutSecretValue(
+  opts: GhSecretsPutOptions,
+  resolvedFile: string | undefined,
+  itemTitle: string,
+  deps: ResolvedDeps,
+): Promise<string> {
+  if (opts.file && opts.fromStdin) {
+    throw new ValidationError("Use either --file or --stdin, not both.");
+  }
+  if (resolvedFile) {
+    if (!existsSync(resolvedFile)) throw new ValidationError(`File not found: ${resolvedFile}`);
+    return readFileSync(resolvedFile, "utf8");
+  }
+  if (opts.fromStdin) {
+    const value = await deps.readStdin();
+    if (!value) throw new ValidationError("No input received on stdin.");
+    return value;
+  }
+  const value = await deps.promptSecret(`Value for ${itemTitle} (input is hidden): `);
+  if (!value) throw new ValidationError("Empty value provided. Nothing saved.");
+  return value;
+}
+
 export async function backupGitHubSecretsToBitwarden(
   opts: GhSecretsBackupOptions,
   rawDeps: GhSecretsDeps = {},
@@ -610,21 +698,7 @@ export async function backupGitHubSecretsToBitwarden(
     };
   }
 
-  const repoSecretValues: Record<string, string> = {};
-  for (const item of discovery.repository_secrets) {
-    const val = await deps.promptSecret(`  ${item.name} (leave blank to skip): `);
-    if (val) repoSecretValues[item.name] = val;
-  }
-
-  const envSecretValues: Record<string, Record<string, string>> = {};
-  for (const [envName, items] of Object.entries(discovery.environment_secrets)) {
-    const map: Record<string, string> = {};
-    for (const item of items) {
-      const val = await deps.promptSecret(`  ${envName}/${item.name} (leave blank to skip): `);
-      if (val) map[item.name] = val;
-    }
-    if (Object.keys(map).length > 0) envSecretValues[envName] = map;
-  }
+  const { repoSecretValues, envSecretValues } = await promptDiscoveredSecrets(discovery, deps);
 
   const payload = buildBackupPayload(discovery, repoSecretValues, envSecretValues);
   const capturedSecrets = countPayloadSecrets(payload);
@@ -738,40 +812,7 @@ export async function restoreGitHubSecretsFromBitwarden(
     };
   }
 
-  for (const [name, value] of Object.entries(payload.repository_secrets ?? {})) {
-    await deps.exec("gh", ["secret", "set", name, "--repo", repo], { input: value });
-    logger.info(`Restored repo secret '${name}'`);
-  }
-  for (const [envName, secrets] of Object.entries(payload.environment_secrets ?? {})) {
-    for (const [name, value] of Object.entries(secrets)) {
-      await deps.exec("gh", ["secret", "set", name, "--repo", repo, "--env", envName], {
-        input: value,
-      });
-      logger.info(`Restored ${envName} secret '${name}'`);
-    }
-  }
-  if (opts.includeVars) {
-    for (const [name, value] of Object.entries(payload.repository_variables ?? {})) {
-      await deps.exec("gh", ["variable", "set", name, "--repo", repo, "--body", String(value)]);
-      logger.info(`Restored repo variable '${name}'`);
-    }
-    for (const [envName, vars] of Object.entries(payload.environment_variables ?? {})) {
-      for (const [name, value] of Object.entries(vars)) {
-        await deps.exec("gh", [
-          "variable",
-          "set",
-          name,
-          "--repo",
-          repo,
-          "--env",
-          envName,
-          "--body",
-          String(value),
-        ]);
-        logger.info(`Restored ${envName} variable '${name}'`);
-      }
-    }
-  }
+  await applyRestoredEntries(repo, payload, opts.includeVars, deps);
 
   if (unlockedHere) {
     logger.info("Tip: run 'bw lock' when finished working with your vault.");
@@ -818,23 +859,7 @@ export async function putOneOffSecretInBitwarden(
     };
   }
 
-  if (opts.file && opts.fromStdin) {
-    throw new ValidationError("Use either --file or --stdin, not both.");
-  }
-
-  let value: string;
-  if (resolvedFile) {
-    if (!existsSync(resolvedFile)) {
-      throw new ValidationError(`File not found: ${resolvedFile}`);
-    }
-    value = readFileSync(resolvedFile, "utf8");
-  } else if (opts.fromStdin) {
-    value = await deps.readStdin();
-    if (!value) throw new ValidationError("No input received on stdin.");
-  } else {
-    value = await deps.promptSecret(`Value for ${itemTitle} (input is hidden): `);
-    if (!value) throw new ValidationError("Empty value provided. Nothing saved.");
-  }
+  const value = await readPutSecretValue(opts, resolvedFile, itemTitle, deps);
 
   const { sessionKey, unlockedHere } = await ensureBwSession(deps);
   const bwEnv = buildBwEnv(deps.env, sessionKey);

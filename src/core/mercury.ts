@@ -74,6 +74,57 @@ export function isMercuryPlanOrAuthError(message: string): boolean {
   ].some((token) => lower.includes(token));
 }
 
+function resolveInvoiceParties(
+  payload: InvoicePayload,
+  opts: CreateInvoiceOptions,
+): { customerId: string; destAccountId: string } {
+  const customerId = (opts.customerId ?? payload.customer_id ?? "").trim();
+  const destAccountId = (opts.destinationAccountId ?? payload.destination_account_id ?? "").trim();
+  if (!customerId) {
+    throw new ValidationError(
+      "Missing customer ID.",
+      "Pass --customer-id or set customer_id in the payload. Run `mercury customers list`.",
+    );
+  }
+  if (!destAccountId) {
+    throw new ValidationError(
+      "Missing destination account ID.",
+      "Pass --destination-account-id, set DAAS_MERCURY_ACCOUNT_ID, or run `mercury accounts list`.",
+    );
+  }
+  return { customerId, destAccountId };
+}
+
+function appendOptionalInvoiceArgs(
+  args: string[],
+  payload: InvoicePayload,
+  opts: CreateInvoiceOptions,
+): void {
+  const optionalPairs: [string, string | undefined][] = [
+    ["--payer-memo", payload.payer_memo],
+    ["--internal-note", payload.internal_note],
+    ["--po-number", payload.po_number],
+    ["--service-period-start-date", payload.service_period_start],
+    ["--service-period-end-date", payload.service_period_end],
+  ];
+  for (const [flag, value] of optionalPairs) {
+    if (value) args.push(flag, value);
+  }
+  for (const cc of payload.cc_emails ?? []) {
+    args.push("--cc-email", cc);
+  }
+  for (const item of payload.line_items) {
+    args.push(
+      "--line-item",
+      JSON.stringify({ name: item.name, unitPrice: item.unitPrice, quantity: item.quantity }),
+    );
+  }
+  // Free-tier-safe defaults: virtual account ACH transfer ($0 fees)
+  if (opts.useRealAccountNumber) args.push("--use-real-account-number");
+  if (opts.enableAchDebit) args.push("--ach-debit-enabled");
+  if (opts.enableCard) args.push("--credit-card-enabled");
+}
+
 /**
  * Validate an invoice payload with Zod and build explicit Mercury CLI args.
  * Defaults to Free-tier-safe virtual-account ACH transfer ($0 fees) and DontSend.
@@ -90,22 +141,7 @@ export function buildCreateInvoiceArgs(
     throw new ValidationError(`Invalid invoice payload: ${details}`);
   }
   const payload = parsed.data;
-
-  const customerId = (opts.customerId ?? payload.customer_id ?? "").trim();
-  const destAccountId = (opts.destinationAccountId ?? payload.destination_account_id ?? "").trim();
-  if (!customerId) {
-    throw new ValidationError(
-      "Missing customer ID.",
-      "Pass --customer-id or set customer_id in the payload. Run `mercury customers list`.",
-    );
-  }
-  if (!destAccountId) {
-    throw new ValidationError(
-      "Missing destination account ID.",
-      "Pass --destination-account-id, set DAAS_MERCURY_ACCOUNT_ID, or run `mercury accounts list`.",
-    );
-  }
-
+  const { customerId, destAccountId } = resolveInvoiceParties(payload, opts);
   const sendOption = opts.sendNow ? "SendNow" : (payload.send_email_option ?? "DontSend");
   const args: string[] = [
     "invoices",
@@ -125,35 +161,7 @@ export function buildCreateInvoiceArgs(
     "--send-email-option",
     sendOption,
   ];
-
-  if (payload.payer_memo) args.push("--payer-memo", payload.payer_memo);
-  if (payload.internal_note) args.push("--internal-note", payload.internal_note);
-  if (payload.po_number) args.push("--po-number", payload.po_number);
-  if (payload.service_period_start) {
-    args.push("--service-period-start-date", payload.service_period_start);
-  }
-  if (payload.service_period_end) {
-    args.push("--service-period-end-date", payload.service_period_end);
-  }
-  for (const cc of payload.cc_emails ?? []) {
-    args.push("--cc-email", cc);
-  }
-  for (const item of payload.line_items) {
-    args.push(
-      "--line-item",
-      JSON.stringify({
-        name: item.name,
-        unitPrice: item.unitPrice,
-        quantity: item.quantity,
-      }),
-    );
-  }
-
-  // Free-tier-safe defaults: virtual account ACH transfer ($0 fees)
-  if (opts.useRealAccountNumber) args.push("--use-real-account-number");
-  if (opts.enableAchDebit) args.push("--ach-debit-enabled");
-  if (opts.enableCard) args.push("--credit-card-enabled");
-
+  appendOptionalInvoiceArgs(args, payload, opts);
   return args;
 }
 

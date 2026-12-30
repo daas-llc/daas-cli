@@ -101,9 +101,9 @@ describe("core/discord validation and payload builders", () => {
       SAMPLE_WEBHOOK_URL,
       buildDiscordPayload({ content: "hello" }),
       {
-        fetchImpl: async (_url, init) => {
+        fetchImpl: (_url, init) => {
           capturedBody = String(init?.body ?? "");
-          return new Response(null, { status: 204 });
+          return Promise.resolve(new Response(null, { status: 204 }));
         },
       },
     );
@@ -113,7 +113,8 @@ describe("core/discord validation and payload builders", () => {
     await assert.rejects(
       () =>
         sendDiscordWebhook(SAMPLE_WEBHOOK_URL, buildDiscordPayload({ content: "fail" }), {
-          fetchImpl: async () => new Response(`bad token ${SAMPLE_WEBHOOK_URL}`, { status: 400 }),
+          fetchImpl: () =>
+            Promise.resolve(new Response(`bad token ${SAMPLE_WEBHOOK_URL}`, { status: 400 })),
         }),
       (err: unknown) => {
         assert.ok(err instanceof CliError);

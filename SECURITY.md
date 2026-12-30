@@ -14,4 +14,4 @@ If you discover a security vulnerability in `@daas-llc/cli`, email **contact@daa
 - **CSV Formula Neutralization:** Exported CSVs neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`).
 - **Safe File Writes:** Config files, session ledgers, and exported CSVs are written atomically with `0700` directories, `0600` file permissions, and path-traversal/symlink checks.
 - **Safe Defaults:** Invoices default to ACH (`$0` fee) and `DontSend` draft mode; mutating commands support `--dry-run`.
-- **Trusted Publishing:** Releases are built and published from protected `main` via GitHub Actions using npm Trusted Publishing (OIDC) with build provenance.
+- **Trusted Publishing:** Releases run from protected `main` with `package-manager-cache: false` via npm Trusted Publishing (OIDC) by default, with an optional `step-security/wait-for-secrets` 2FA OTP mode (`use_otp: true`).

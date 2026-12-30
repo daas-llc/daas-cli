@@ -76,35 +76,48 @@ function deepMerge(
   return out;
 }
 
-function readEnvOverrides(env: NodeJS.ProcessEnv): {
-  overrides: Record<string, unknown>;
-  keysUsed: string[];
-} {
-  const keysUsed: string[] = [];
-  const mercury: Record<string, unknown> = {};
-  const calcom: Record<string, unknown> = {};
-  const discord: Record<string, unknown> = {};
-  const notifications: Record<string, unknown> = {};
-  const sessions: Record<string, unknown> = {};
+function parsePositiveIntEnv(key: string, val: string): number {
+  const parsed = Number(val);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new ValidationError(`Invalid ${key} '${val}'. Expected positive integer.`);
+  }
+  return parsed;
+}
 
-  const track = (key: string): string | undefined => {
-    const val = env[key]?.trim();
-    if (val) {
-      keysUsed.push(key);
-      return val;
+function parsePositiveNumEnv(key: string, val: string): number {
+  const parsed = Number(val);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new ValidationError(`Invalid ${key} '${val}'. Expected positive number.`);
+  }
+  return parsed;
+}
+
+type EnvTracker = (key: string) => string | undefined;
+
+function readStringMap(
+  track: EnvTracker,
+  entries: readonly (readonly [field: string, ...envKeys: string[]])[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [field, ...envKeys] of entries) {
+    for (const key of envKeys) {
+      const val = track(key);
+      if (val) {
+        out[field] = val;
+        break;
+      }
     }
-    return undefined;
-  };
+  }
+  return out;
+}
 
-  const mercuryBin = track("DAAS_MERCURY_BIN") ?? track("MERCURY_BIN");
-  if (mercuryBin) mercury.binary = mercuryBin;
-
-  const destAcct = track("DAAS_MERCURY_ACCOUNT_ID");
-  if (destAcct) mercury.destinationAccountId = destAcct;
-
-  const mercurySend = track("DAAS_MERCURY_SEND_OPTION");
-  if (mercurySend) mercury.defaultSendOption = mercurySend;
-
+function readMercuryEnv(track: EnvTracker): Record<string, unknown> {
+  const mercury = readStringMap(track, [
+    ["binary", "DAAS_MERCURY_BIN", "MERCURY_BIN"],
+    ["destinationAccountId", "DAAS_MERCURY_ACCOUNT_ID"],
+    ["defaultSendOption", "DAAS_MERCURY_SEND_OPTION"],
+    ["exportsDir", "DAAS_MERCURY_EXPORTS_DIR"],
+  ]);
   const taxRate = track("DAAS_TAX_RATE");
   if (taxRate !== undefined) {
     const parsed = Number(taxRate);
@@ -115,40 +128,14 @@ function readEnvOverrides(env: NodeJS.ProcessEnv): {
     }
     mercury.defaultTaxRate = parsed;
   }
+  return mercury;
+}
 
-  const exportsDir = track("DAAS_MERCURY_EXPORTS_DIR");
-  if (exportsDir) mercury.exportsDir = exportsDir;
-
-  const calcomBin = track("DAAS_CALCOM_BIN") ?? track("CALCOM_BIN");
-  if (calcomBin) calcom.binary = calcomBin;
-
-  const calcomUser = track("DAAS_CALCOM_USERNAME");
-  if (calcomUser) calcom.username = calcomUser;
-
-  const calcomTimezone = track("DAAS_CALCOM_TIMEZONE");
-  if (calcomTimezone) calcom.timezone = calcomTimezone;
-
-  const calcomWebhookSecret = track("DAAS_CALCOM_WEBHOOK_SECRET");
-  if (calcomWebhookSecret) calcom.webhookSecret = calcomWebhookSecret;
-
-  const discordGuildId = track("DAAS_DISCORD_GUILD_ID");
-  if (discordGuildId) discord.guildId = discordGuildId;
-
-  const discordUserId = track("DAAS_DISCORD_USER_ID");
-  if (discordUserId) discord.mentionUserId = discordUserId;
-
-  const discordCalcomChannel = track("DAAS_DISCORD_CALCOM_CHANNEL_ID");
-  if (discordCalcomChannel) discord.calcomChannelId = discordCalcomChannel;
-
-  const discordCalcomWebhook = track("DAAS_CALCOM_DISCORD_WEBHOOK_URL");
-  if (discordCalcomWebhook) discord.calcomWebhookUrl = discordCalcomWebhook;
-
-  const discordMercuryChannel = track("DAAS_DISCORD_MERCURY_CHANNEL_ID");
-  if (discordMercuryChannel) discord.mercuryChannelId = discordMercuryChannel;
-
-  const discordMercuryWebhook = track("DAAS_MERCURY_DISCORD_WEBHOOK_URL");
-  if (discordMercuryWebhook) discord.mercuryWebhookUrl = discordMercuryWebhook;
-
+function readNotificationsEnv(track: EnvTracker): Record<string, unknown> {
+  const notifications = readStringMap(track, [
+    ["statePath", "DAAS_NOTIFICATION_STATE_PATH"],
+    ["webhookSecret", "DAAS_MERCURY_WEBHOOK_SECRET"],
+  ]);
   const notifyEvents = track("DAAS_MERCURY_NOTIFY_EVENTS");
   if (notifyEvents) {
     notifications.enabledEvents = notifyEvents
@@ -156,71 +143,75 @@ function readEnvOverrides(env: NodeJS.ProcessEnv): {
       .map((s) => s.trim())
       .filter(Boolean);
   }
+  return notifications;
+}
 
-  const notifyStatePath = track("DAAS_NOTIFICATION_STATE_PATH");
-  if (notifyStatePath) notifications.statePath = notifyStatePath;
-
-  const mercuryWebhookSecret = track("DAAS_MERCURY_WEBHOOK_SECRET");
-  if (mercuryWebhookSecret) notifications.webhookSecret = mercuryWebhookSecret;
-
+function readSessionsEnv(track: EnvTracker): Record<string, unknown> {
+  const sessions = readStringMap(track, [
+    ["eventTypeSlug", "DAAS_SESSION_EVENT_SLUG"],
+    ["currencyCode", "DAAS_SESSION_CURRENCY"],
+    ["invoicePrefix", "DAAS_SESSION_INVOICE_PREFIX"],
+    ["sendEmailOption", "DAAS_SESSION_SEND_OPTION"],
+    ["statePath", "DAAS_STATE_PATH"],
+  ]);
   const eventTypeId = track("DAAS_SESSION_EVENT_TYPE_ID");
   if (eventTypeId !== undefined) {
-    const parsed = Number(eventTypeId);
-    if (!Number.isInteger(parsed) || parsed <= 0) {
-      throw new ValidationError(
-        `Invalid DAAS_SESSION_EVENT_TYPE_ID '${eventTypeId}'. Expected positive integer.`,
-      );
-    }
-    sessions.eventTypeId = parsed;
+    sessions.eventTypeId = parsePositiveIntEnv("DAAS_SESSION_EVENT_TYPE_ID", eventTypeId);
   }
-
-  const eventTypeSlug = track("DAAS_SESSION_EVENT_SLUG");
-  if (eventTypeSlug) sessions.eventTypeSlug = eventTypeSlug;
-
   const durationMinutes = track("DAAS_SESSION_DURATION_MINUTES");
   if (durationMinutes !== undefined) {
-    const parsed = Number(durationMinutes);
-    if (!Number.isInteger(parsed) || parsed <= 0) {
-      throw new ValidationError(`Invalid DAAS_SESSION_DURATION_MINUTES '${durationMinutes}'.`);
-    }
-    sessions.durationMinutes = parsed;
+    sessions.durationMinutes = parsePositiveIntEnv(
+      "DAAS_SESSION_DURATION_MINUTES",
+      durationMinutes,
+    );
   }
-
   const priceUsd = track("DAAS_SESSION_PRICE_USD");
   if (priceUsd !== undefined) {
-    const parsed = Number(priceUsd);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      throw new ValidationError(
-        `Invalid DAAS_SESSION_PRICE_USD '${priceUsd}'. Expected positive number.`,
-      );
-    }
-    sessions.priceUsd = parsed;
+    sessions.priceUsd = parsePositiveNumEnv("DAAS_SESSION_PRICE_USD", priceUsd);
   }
-
-  const currency = track("DAAS_SESSION_CURRENCY");
-  if (currency) sessions.currencyCode = currency;
-
-  const invoicePrefix = track("DAAS_SESSION_INVOICE_PREFIX");
-  if (invoicePrefix) sessions.invoicePrefix = invoicePrefix;
-
-  const sendOpt = track("DAAS_SESSION_SEND_OPTION");
-  if (sendOpt) sessions.sendEmailOption = sendOpt;
-
   const autoConfirm = track("DAAS_SESSION_AUTO_CONFIRM");
   if (autoConfirm !== undefined) {
     sessions.autoConfirmOnPaid = autoConfirm.toLowerCase() === "true" || autoConfirm === "1";
   }
+  return sessions;
+}
 
-  const statePath = track("DAAS_STATE_PATH");
-  if (statePath) sessions.statePath = statePath;
+function readEnvOverrides(env: NodeJS.ProcessEnv): {
+  overrides: Record<string, unknown>;
+  keysUsed: string[];
+} {
+  const keysUsed: string[] = [];
+  const track: EnvTracker = (key) => {
+    const val = env[key]?.trim();
+    if (!val) return undefined;
+    keysUsed.push(key);
+    return val;
+  };
+
+  const sections: Record<string, Record<string, unknown>> = {
+    mercury: readMercuryEnv(track),
+    calcom: readStringMap(track, [
+      ["binary", "DAAS_CALCOM_BIN", "CALCOM_BIN"],
+      ["username", "DAAS_CALCOM_USERNAME"],
+      ["timezone", "DAAS_CALCOM_TIMEZONE"],
+      ["webhookSecret", "DAAS_CALCOM_WEBHOOK_SECRET"],
+    ]),
+    discord: readStringMap(track, [
+      ["guildId", "DAAS_DISCORD_GUILD_ID"],
+      ["mentionUserId", "DAAS_DISCORD_USER_ID"],
+      ["calcomChannelId", "DAAS_DISCORD_CALCOM_CHANNEL_ID"],
+      ["calcomWebhookUrl", "DAAS_CALCOM_DISCORD_WEBHOOK_URL"],
+      ["mercuryChannelId", "DAAS_DISCORD_MERCURY_CHANNEL_ID"],
+      ["mercuryWebhookUrl", "DAAS_MERCURY_DISCORD_WEBHOOK_URL"],
+    ]),
+    notifications: readNotificationsEnv(track),
+    sessions: readSessionsEnv(track),
+  };
 
   const overrides: Record<string, unknown> = {};
-  if (Object.keys(mercury).length > 0) overrides.mercury = mercury;
-  if (Object.keys(calcom).length > 0) overrides.calcom = calcom;
-  if (Object.keys(discord).length > 0) overrides.discord = discord;
-  if (Object.keys(notifications).length > 0) overrides.notifications = notifications;
-  if (Object.keys(sessions).length > 0) overrides.sessions = sessions;
-
+  for (const [name, data] of Object.entries(sections)) {
+    if (Object.keys(data).length > 0) overrides[name] = data;
+  }
   return { overrides, keysUsed };
 }
 

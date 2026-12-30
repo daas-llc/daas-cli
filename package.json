@@ -1,7 +1,7 @@
 {
   "name": "@daas-llc/cli",
-  "version": "0.1.0",
-  "description": "Local-first developer and business operations CLI for Mercury, Cal.com, Discord, GitHub, and Bitwarden.",
+  "version": "0.1.1",
+  "description": "Local-first CLI for Mercury ACH invoicing, Cal.com Discord webhooks, and GitHub-to-Bitwarden secret backups.",
   "license": "MIT",
   "author": "DaaS LLC <contact@daas.llc>",
   "homepage": "https://daas.llc",
@@ -38,8 +38,8 @@
     "prepublishOnly": "npm run clean && npm run ci"
   },
   "devDependencies": {
-    "@daas-llc/ts-sdk": "https://github.com/daas-llc/daas-ts-sdk/releases/download/v0.1.0/daas-llc-ts-sdk-0.1.0.tgz",
-    "@types/node": "^22.0.0"
+    "@daas-llc/ts-sdk": "^0.1.0",
+    "@types/node": "^26.6.12"
   },
   "dependencies": {
     "commander": "^15.1.0",
