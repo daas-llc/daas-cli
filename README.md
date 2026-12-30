@@ -6,7 +6,7 @@ Built with strict TypeScript, Commander, Zod, and Pino. Authentication stays wit
 
 ## Install
 
-Requires **Node.js >= 24**.
+Requires **Node.js >= 26**.
 
 ```bash
 # npm
