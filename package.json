@@ -23,7 +23,7 @@
     "SECURITY.md"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && chmod +x bin/daas.js",
@@ -38,7 +38,7 @@
     "prepublishOnly": "npm run clean && npm run ci"
   },
   "devDependencies": {
-    "@daas-llc/ts-sdk": "^0.1.0",
+    "@daas-llc/ts-sdk": "^0.1.1",
     "@types/node": "^26.6.12"
   },
   "dependencies": {
